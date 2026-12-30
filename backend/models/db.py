@@ -3,7 +3,21 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func
+from sqlalchemy import (
+    ARRAY,
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    SmallInteger,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -38,10 +52,13 @@ class Match(Base):
 
     __tablename__ = "matches"
     __table_args__ = (
+        UniqueConstraint("riot_match_id", name="uq_match_riot_id"),
         Index("ix_matches_game_start_timestamp", "gameStartTimestamp"),
     )
 
     gameId: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    riot_match_id: Mapped[str | None] = mapped_column(String(40))
+    review_events: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     gameDuration: Mapped[int] = mapped_column(Integer, nullable=False)
     gameStartTimestamp: Mapped[int] = mapped_column(BigInteger, nullable=False)
     queueId: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -73,7 +90,9 @@ class MatchParticipant(Base):
         nullable=False,
         index=True,
     )
-    puuid: Mapped[str | None] = mapped_column(String(78), nullable=True, index=True)
+    puuid: Mapped[str | None] = mapped_column(String(78), nullable=True)
+    riot_slot: Mapped[int | None] = mapped_column(SmallInteger)
+    items: Mapped[list[int] | None] = mapped_column(ARRAY(Integer))
     kills: Mapped[int] = mapped_column(Integer, nullable=False)
     deaths: Mapped[int] = mapped_column(Integer, nullable=False)
     assists: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -128,12 +147,11 @@ class MatchTimelineFrame(Base):
 
     __tablename__ = "match_timeline_frames"
     __table_args__ = (
-        # Explicitly define the read path index so Alembic doesn't infer only PK indexing.
+        # Repeated match/player pairs let PostgreSQL deduplicate minute entries.
         Index(
-            "ix_match_timeline_frames_match_id_participant_id_minute",
+            "ix_match_timeline_frames_match_id_participant_id",
             "match_id",
             "participant_id",
-            "minute",
         ),
         {"info": {"timescaledb_hypertable": True}},
     )
@@ -156,7 +174,6 @@ class MatchTimelineFrame(Base):
     position_x: Mapped[int] = mapped_column(Integer, nullable=False)
     position_y: Mapped[int] = mapped_column(Integer, nullable=False)
     match: Mapped[Match] = relationship(back_populates="timeline_frames")
-    __mapper_args__ = {"primary_key": ["id", "frame_timestamp"]}
 
 
 

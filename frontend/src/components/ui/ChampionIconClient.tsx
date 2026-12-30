@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
 
 interface ChampionIconClientProps {
   championId: number;
@@ -11,35 +11,13 @@ export default function ChampionIconClient({
   championId,
   size = 40,
 }: ChampionIconClientProps) {
-  const [imageUrl, setImageUrl] = useState<string>("");
-  const [name, setName] = useState<string>("");
-
-  useEffect(() => {
-    // fetch patch version then build URL
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        // fetch champion data
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const found = Object.entries(champions).find(
-          ([, c]) => parseInt(c.key) === championId
-        );
-        if (found) {
-          const [keyName, champion] = found;
-          setName(champion.name);
-          setImageUrl(
-            `https://ddragon.leagueoflegends.com/cdn/${patch}/img/champion/${keyName}.png`
-          );
-        }
-      })
-      .catch(() => {});
-  }, [championId]);
-
+  const { data, isError } = useChampionCatalog();
+  const champ = data?.map[championId];
+  const name = champ?.name ?? "Unknown champion";
+  const imageUrl = champ && data
+    ? `https://ddragon.leagueoflegends.com/cdn/${data.patch}/img/champion/${champ.key}.png`
+    : null;
+  if (isError || (data && !champ)) return <span className="text-dim" style={{width:size}}>#{championId}</span>;
   if (!imageUrl) {
     return (
       <div
@@ -57,6 +35,7 @@ export default function ChampionIconClient({
     >
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img
+        loading="lazy"
         src={imageUrl}
         alt={name}
         width={size}

@@ -1,13 +1,16 @@
 import { notFound, redirect } from "next/navigation";
+import { isAxiosError } from "axios";
+import PlayerImport from "@/components/profile/PlayerImport";
 import { getSummoner, getStatsOverview } from "@/lib/api";
 import ProfilePageContent from "@/components/profile/ProfilePageContent";
 import { buildSummonerProfilePath } from "@/lib/summonerRoute";
 
 interface ProfilePageProps {
   params: Promise<{ puuid: string }>;
+  searchParams: Promise<{region?: string}>;
 }
 
-export default async function ProfilePage({ params }: ProfilePageProps) {
+export default async function ProfilePage({ params, searchParams }: ProfilePageProps) {
   const { puuid } = await params;
 
   // fetch both in parallel
@@ -17,6 +20,12 @@ export default async function ProfilePage({ params }: ProfilePageProps) {
   ]);
 
   if (summoner.status === "rejected") {
+    const {region} = await searchParams;
+    if (region && isAxiosError(summoner.reason) && summoner.reason.response?.status === 404) {
+      return <div className="profile-view"><section className="player-cover">
+        <PlayerImport puuid={puuid} region={region}/>
+      </section></div>;
+    }
     notFound();
   }
 
@@ -32,7 +41,7 @@ export default async function ProfilePage({ params }: ProfilePageProps) {
     tagLine: summonerData.tag_line,
   });
 
-  if (canonicalPath !== `/summoner/${puuid}`) {
+  if (!summonerData.preview && canonicalPath !== `/summoner/${puuid}`) {
     redirect(canonicalPath);
   }
 

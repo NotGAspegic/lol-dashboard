@@ -10,12 +10,12 @@ from .riot_dtos import (
 )
 
 __all__ = [
-    "SummonerDTO",
     "LeagueEntryDTO",
-    "ParticipantDTO",
-    "MatchInfoDTO",
     "MatchDTO",
-    "PositionDTO",
+    "MatchInfoDTO",
+    "ParticipantDTO",
     "ParticipantFrameDTO",
+    "PositionDTO",
+    "SummonerDTO",
     "TimelineFrameDTO",
 ]

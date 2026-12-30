@@ -158,9 +158,16 @@ cd backend && python ingest.py --summoner "Name#TAG" --region euw1 --count 50
 
 | Task                            | Schedule     |
 |---------------------------------|--------------|
-| refresh_all_tracked_summoners   | Every 6h UTC |
+| refresh_all_tracked_summoners   | Every minute, up to 4 eligible players |
 | retry_failed_ingestions         | 3am UTC daily|
 | heartbeat ping                  | Every 5 min  |
+| retrain_models_weekly           | Sunday, 2am UTC |
+
+Use one Beat process. The interactive worker consumes `priority_ingestion,refresh` under the name `click@%h`. The background worker consumes `ingestion`. All processes must share the same Redis database and Riot key. The WSL launcher configures these queues.
+
+With `AUTO_REFRESH_ENABLED=true`, each player becomes eligible after `AUTO_REFRESH_HOURS` (default 6). Each tick schedules up to `AUTO_REFRESH_BATCH` (default 4). This is an eligibility interval. A backlog or an upstream quota can extend a full rotation. Redis leases prevent a second scheduler from immediately redispatching the same player. When idle or at the cutoff the scheduler waits 15 minutes between database checks. A Riot authorization failure defers new batches for ten minutes. Configure these values in `backend/.env` and restart the workers and API.
+
+Each successful profile refresh saves current ranks. Automatic match checks query up to 20 recent Solo/Duo IDs with a two-hour overlap from the latest saved game, or five IDs if the player has no saved games. The worker skips saved match IDs. Set `AUTO_REFRESH_ENABLED=false` to stop scheduling new batches. Existing queued work may finish. Pausing updates preserves every tracked player.
 
 ## Manual Refresh
 
@@ -196,4 +203,55 @@ curl "http://localhost:8000/api/v1/predict/tilt/sSgLCSbC5TSfM-4fDmQgWU8jaykJVuCQ
 
 
 
+
+## Background ranked collection in Kali WSL
+
+From the repository root, use the local backend and a valid Riot key in `backend/.env`.
+
+```bash
+./scripts/local-backend.sh start
+./scripts/collector.sh start
+./scripts/collector.sh status
+./scripts/collector.sh logs    # Ctrl+C exits the log viewer
+./scripts/collector.sh pause
+./scripts/collector.sh resume
+./scripts/collector.sh stop
+```
+
+Each round samples one new Solo/Duo player per platform (NA, EUW, KR),
+rotates Iron through Diamond and requests five recent games each. The collector
+waits for worker results and continues immediately. Use `--minutes 15` for
+a break between rounds. Local Riot clients share a Redis rolling limit of
+20 requests per second and 100 per 120 seconds across all regions. Background
+calls wait when total usage reaches 16 or 85 respectively, leaving capacity for
+live games and interactive profile requests.
+A Riot 429 pauses requests across workers for the Retry-After period. The collector skips
+known profiles and existing games. An empty ladder sample skips that platform.
+Stop before changing settings. For example, to run just two rounds:
+
+```bash
+./scripts/collector.sh start --regions na,euw --tiers gold,diamond --games 3 --minutes 30 --max-mb 500 --rounds 2
+```
+
+The default `IMPORT_LIMIT_MB=900` means 900,000,000 bytes. The collector checks
+PostgreSQL size before each player. Use `--max-mb` to stop an individual run
+earlier. Background scheduling, queued match imports and the command-line
+ingestion pipeline also check the shared cutoff. Concurrent transactions and
+other writes can still increase usage. This measures the current PostgreSQL
+database, separate from Neon project billing and compute. The scheduler stores
+seven days of hourly size samples in Redis. Existing profiles, matches and
+history remain available at the cutoff. Reimports skip unchanged participant
+and timeline snapshots. No bulk cleanup is required.
+
+Collector pause and stop leave queued work and Beat schedules intact. To suspend
+both, use `./scripts/local-backend.sh stop`. See the [private operations
+dashboard](../README.md#private-operations-dashboard) for monitoring.
+
+Run `alembic upgrade head` from the backend environment to apply the compact
+timeline index and enable earlier PostgreSQL compression on new participant rows.
+The migrations preserve all timeline minutes, challenges and perks.
+
+The user service runs while WSL is running. Start it again after WSL shutdown.
+If Riot denies access, update the key in `backend/.env`, restart the local backend
+and start the collector again. Session counts reset on start.
 

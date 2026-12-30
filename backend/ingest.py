@@ -4,10 +4,8 @@ import argparse
 import asyncio
 import json
 import logging
-from typing import Tuple
 
 from ingestion.pipeline import ingest_summoner
-
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +15,7 @@ def _print_progress(current: int, total: int, match_id: str) -> None:
     print(f"[{current}/{total}] Ingesting {match_id}...", flush=True)
 
 
-def _parse_summoner_arg(value: str) -> Tuple[str, str]:
+def _parse_summoner_arg(value: str) -> tuple[str, str]:
     """Parse a Riot ID in the form Name#TAG into (game_name, tag_line)."""
     candidate = value.strip()
     if not candidate:

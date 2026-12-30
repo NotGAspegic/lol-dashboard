@@ -15,14 +15,14 @@ Thanks for taking a look at Farsight. This guide explains how to run the project
 - `frontend/` Next.js application
 - `backend/` FastAPI API, Celery workers, ML pipeline, Alembic migrations
 - `infra/` local Docker Compose and deployment-related files
-- `blueprints/` planning and architecture HTML docs
+- `docs/images/` screenshots used on the project page
 
 ## Environment Setup
 
 ### Backend environment
 
 ```bash
-cp backend/.env.example backend/.env
+cp -n backend/.env.example backend/.env
 ```
 
 Required values:

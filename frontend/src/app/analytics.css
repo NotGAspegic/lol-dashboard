@@ -1,0 +1,78 @@
+/* Shared player and game analytics */
+.lab-card {background:var(--surface);border:1px solid var(--border-soft);border-radius:18px;min-width:0}
+.lab-card {padding:clamp(16px,2vw,26px)}
+.lab-card,.recent-results {font-variant-numeric:tabular-nums}
+.lab-card :is(h2,h3),.lab-heading,.lab-switch,.stepper,.recent-results,.recent-results>div,.notes>div,.masteries>div,.timeline-row {display:flex;align-items:center;gap:10px}
+.lab-card :is(h2,h3) {font-size:18px;letter-spacing:-.03em;font-weight:700;color:var(--foreground-strong)}
+.lab-card h3 {font-size:15px}
+.lab-card h2 svg {color:var(--primary)}
+.lab-card p,.lab-card small,.recent-results small {font-size:12px;color:var(--dim);line-height:1.55}
+.lab-card p {margin-top:7px}
+.lab-card small {display:block}
+.lab-card :is(button,select) {font-size:13px;font-weight:550}
+.lab-heading,.stepper,.team-columns h3 {justify-content:space-between}
+.lab-heading {flex-wrap:wrap}
+.lab-heading select {min-height:42px;max-width:100%;padding:0 12px;background:var(--surface2);border:1px solid var(--border-soft);border-radius:11px;color:var(--foreground)}
+.lab-switch {gap:3px;border-radius:12px;padding:4px;background:var(--app-bg);border:1px solid var(--border-soft);max-width:100%;overflow-x:auto}
+.lab-switch button {flex:1;white-space:nowrap;color:var(--dim);padding:8px 13px;border-radius:8px}
+.lab-switch button:hover,.stepper button:hover {color:var(--primary)}
+.lab-switch button[aria-pressed=true] {color:var(--primary);background:color-mix(in srgb,var(--primary) 16%,var(--surface));box-shadow:0 1px 5px #0001}
+.positive {color:var(--success)}
+.negative {color:var(--danger)}
+.recent-results {gap:16px;padding:16px clamp(16px,3vw,36px);border-top:1px solid var(--border-soft);font-size:13px}
+.recent-results>div {gap:5px}
+.recent-results span {font-size:12px;font-weight:750;border-radius:6px;display:grid;place-items:center;width:28px;height:26px;background:color-mix(in srgb,currentColor 13%,transparent)}
+.insight-grid,.team-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.metric-list {font-size:13px;margin:12px 0}
+.metric-list>div {display:grid;grid-template-columns:1.6fr 1fr 1fr;text-align:right;align-items:center;padding:5px 0;border-bottom:1px solid var(--border-soft)}
+.metric-list>div>:first-child {text-align:left}
+.metric-list>div>:last-child {color:var(--dim)}
+.phase-grid {display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:22px 0}
+.phase-grid>div {border-radius:12px;background:var(--surface2);padding:16px 5px;text-align:center}
+.phase-grid strong {display:block;font-size:clamp(20px,2vw,27px);letter-spacing:-.04em;margin:4px 0}
+.notes {display:grid;gap:12px;font-size:13px;line-height:1.5}
+.notes svg {flex:none}
+.notes b {color:var(--foreground-strong);margin-right:5px}
+.masteries {display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:20px;margin-top:20px;font-size:14px}
+.game-scrub {margin-top:18px}
+.game-scrub input {display:block;cursor:ew-resize;width:100%;margin:16px auto 24px;accent-color:var(--primary)}
+.stepper {min-width:150px;font-size:14px}
+.stepper button {padding:6px;background:var(--surface2);border-radius:8px}
+.stepper button:disabled {opacity:.35}
+.team-columns {gap:clamp(16px,5vw,68px)}
+.blue-side {--side:#619ffa}
+.red-side {--side:var(--danger)}
+.team-columns h3 {color:var(--side);margin-bottom:10px}
+.timeline-row {padding:7px 0;font-size:13px}
+.timeline-row>div:nth-child(2) {flex:1;min-width:0}
+.timeline-row i {display:block;margin-top:4px;height:4px;border-radius:3px;background:var(--side);transition:width .14s}
+.timeline-row em {font-style:normal;color:var(--primary);font-weight:700}
+@media(max-width:1050px){
+  .topbar .wrap {gap:18px}
+  .topbar nav {gap:14px}
+  .topbar nav a svg {display:none}
+}
+@media(max-width:930px){
+  .utilities summary span {display:none}
+  .topbar nav {gap:10px}
+}
+@media(max-width:760px){
+  .insight-grid,.team-columns {grid-template-columns:1fr}
+  .topbar .wrap,.topbar nav {gap:3px}
+  .topbar nav a svg {display:block}
+  .topbar nav a {width:31px}
+  .lab-switch button {padding:8px;font-size:12px}
+  .lab-heading select {font-size:12px}
+  .recent-results {gap:8px;flex-wrap:wrap;font-size:11px}
+  .recent-results>div {gap:3px}
+  .recent-results span {width:21px;height:22px;font-size:10px}
+  .recent-results small {display:none}
+  .phase-grid {gap:6px}
+  .phase-grid small {font-size:10px}
+}
+@media(max-width:430px){
+  .topbar .brand {font-size:0;gap:0}
+  .topbar .utilities {gap:0}
+  .timeline-row {font-size:12px}
+}
+@media(prefers-reduced-motion:reduce){.timeline-row i{transition:none}}

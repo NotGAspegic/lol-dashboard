@@ -1,36 +1,25 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Farsight frontend
 
-## Getting Started
+Follow the [project setup](../README.md#run-it-locally) to start the API. Run these commands in `frontend/`.
 
-First, run the development server:
+| Task | Command |
+| --- | --- |
+| Install dependencies | `npm ci` |
+| Start [Next.js](http://localhost:3000) | `npm run dev` |
+| Run unit tests | `npm test` |
+| Build for production | `npm run build` |
+| Serve the build | `npm start` |
+
+Development requests to `/api/` go to `http://127.0.0.1:8000`. Set `FARSIGHT_API_ORIGIN` to a trusted HTTPS backend origin before building for Vercel. Keep the admin token and Riot key on the backend.
+
+## Browser tests
+
+With Next.js running, open a second terminal in this directory and run the following in a Python virtual environment.
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+python -m pip install 'playwright>=1.50,<2'
+python -m playwright install chromium
+npm run test:browser
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+The tests use local fixtures and a dummy credential. Set `FARSIGHT_TEST_URL` for another local port or `CHROMIUM_PATH` to use an installed Chromium binary.

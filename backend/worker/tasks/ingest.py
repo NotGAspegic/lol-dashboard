@@ -1,174 +1,29 @@
 import asyncio
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 from celery import shared_task
-import redis as redis_sync
-from redis.asyncio import Redis
-from sqlalchemy import select, update
-from sqlalchemy.orm import Session
-
 from celery.exceptions import MaxRetriesExceededError
-from models.db import FailedIngestion
-from datetime import datetime
-
 from config import settings
-from database_sync import SyncSessionFactory
+from database_sync import SyncSessionFactory, import_limit_reached
+from db.match_identity import canonical_id, store_match, validate_payloads
 from db.ops_sync import (
-    upsert_match_sync,
     upsert_participants_sync,
     upsert_timeline_frames_sync,
 )
-from models.db import Match, Summoner
-from models.riot_dtos import MatchDTO, ParticipantFrameDTO, TimelineFrameDTO
-from riot.client import RiotClient
-from riot.client import RiotMatchNotFoundError
-from riot.rate_limiter import RiotDualBucketRateLimiter
-from riot.client import RiotRateLimitedError
-
+from models.db import FailedIngestion, Match, MatchParticipant, Summoner
+from models.riot_dtos import MatchDTO, validate_timeline_payload
+from riot.client import RiotClient, RiotMatchNotFoundError, RiotRateLimitedError
+from sqlalchemy import func, select, update
+from utils.cache import invalidate_profiles
 
 logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 RATE_LIMIT_RETRY_DELAY_SECONDS = 30
 SERVER_ERROR_RETRY_DELAY_SECONDS = 60
-
-
-def _invalidate_profile_cache_sync(puuid: str) -> None:
-    try:
-        r = redis_sync.from_url(settings.redis_url, decode_responses=True)
-        keys_to_delete = [
-            f"summoner:{puuid}",
-            f"ranked_summary:{puuid}",
-            f"champion_stats:{puuid}",
-            f"stats_overview:{puuid}",
-            f"tilt_prediction:{puuid}",
-            f"damage_efficiency:{puuid}",
-            f"vision_impact:{puuid}",
-            f"matchups:{puuid}",
-            f"playstyle:{puuid}",
-            f"perf_scatter:{puuid}",
-        ]
-        r.delete(*keys_to_delete)
-
-        for pattern in [
-            f"matches:{puuid}:*",
-            f"gold_curves:{puuid}:*",
-            f"kda_trend:{puuid}:*",
-        ]:
-            cursor = 0
-            while True:
-                cursor, keys = r.scan(cursor, match=pattern, count=100)
-                if keys:
-                    r.delete(*keys)
-                if cursor == 0:
-                    break
-
-        r.close()
-    except Exception:
-        logger.warning("Cache invalidation failed after ingest for puuid=%s", puuid, exc_info=True)
-
-
-def _extract_game_id(match_id: str) -> int:
-    """Extract integer game ID from Riot match IDs like NA1_5531823714."""
-    candidate = match_id.strip()
-    if not candidate:
-        raise ValueError("match_id cannot be empty.")
-
-    numeric_part = candidate.rsplit("_", maxsplit=1)[-1]
-    if not numeric_part.isdigit():
-        raise ValueError(
-            "match_id must end with a numeric game ID (example: NA1_5531823714)."
-        )
-    return int(numeric_part)
-
-
-def _match_exists_sync(session: Session, game_id: int) -> bool:
-    existing_match_id = session.scalar(
-        select(Match.gameId).where(Match.gameId == game_id)
-    )
-    return existing_match_id is not None
-
-
-async def _acquire_rate_limit_slot(
-    rate_limiter: RiotDualBucketRateLimiter,
-    region: str,
-) -> None:
-    """Block until the configured limiter allows a request for the region scope."""
-    scope = region.strip().lower()
-    while True:
-        decision = await rate_limiter.acquire(scope)
-        if decision.allowed:
-            return
-
-        wait_seconds = max(decision.retry_after_ms, 1) / 1000
-        await asyncio.sleep(wait_seconds)
-
-
-def _validate_timeline_payload(timeline_payload: dict[str, Any]) -> dict[str, Any]:
-    """Validate timeline frames and participant frame records using project DTOs."""
-    info = timeline_payload.get("info")
-    if not isinstance(info, dict):
-        raise ValueError("Timeline payload missing 'info' object.")
-
-    frames = info.get("frames")
-    if not isinstance(frames, list):
-        raise ValueError("Timeline payload missing 'info.frames' list.")
-
-    normalized_frames: list[dict[str, Any]] = []
-
-    for frame_index, frame in enumerate(frames):
-        if not isinstance(frame, dict):
-            raise ValueError(f"Timeline frame at index {frame_index} must be an object.")
-
-        timestamp = frame.get("timestamp")
-        if not isinstance(timestamp, int):
-            raise ValueError(
-                f"Timeline frame at index {frame_index} is missing integer 'timestamp'."
-            )
-
-        participant_frames_raw = frame.get("participantFrames")
-        if not isinstance(participant_frames_raw, (dict, list)):
-            raise ValueError(
-                f"Timeline frame at index {frame_index} has invalid 'participantFrames'."
-            )
-
-        if isinstance(participant_frames_raw, dict):
-            participant_items = participant_frames_raw.items()
-        else:
-            participant_items = (
-                (None, participant_frame) for participant_frame in participant_frames_raw
-            )
-
-        participant_frames_payload: list[dict[str, Any]] = []
-        for participant_key, participant_frame in participant_items:
-            if not isinstance(participant_frame, dict):
-                raise ValueError(
-                    f"participantFrames entry in frame {frame_index} must be an object."
-                )
-
-            candidate_payload = dict(participant_frame)
-            if candidate_payload.get("participantId") is None and participant_key is not None:
-                candidate_payload["participantId"] = int(participant_key)
-
-            participant_dto = ParticipantFrameDTO.model_validate(candidate_payload)
-            participant_frames_payload.append(participant_dto.model_dump())
-
-        frame_dto = TimelineFrameDTO.model_validate(
-            {"participantFrames": participant_frames_payload}
-        )
-        normalized_frames.append(
-            {
-                "timestamp": timestamp,
-                "participantFrames": [
-                    participant_frame.model_dump()
-                    for participant_frame in frame_dto.participantFrames
-                ],
-            }
-        )
-
-    return {"frames": normalized_frames}
 
 
 def _ingest_match_on_failure(self, exc, task_id, args, kwargs, einfo):
@@ -212,16 +67,20 @@ def ingest_match(
     match_id: str,
     region: str,
     refresh_existing: bool = False,
+    background: bool = True,
 ) -> dict[str, Any]:
     """Fetch, validate, and persist a single match as the core ingestion unit."""
-    game_id = _extract_game_id(match_id)
+    match_id = canonical_id(match_id)
+    game_id = int(match_id.split("_")[1])
     normalized_region = region.strip().lower()
     if not normalized_region:
         raise ValueError("region cannot be empty.")
 
     # Step 1: check if match_id already exists in DB.
     with SyncSessionFactory() as check_session:
-        match_exists = _match_exists_sync(check_session, game_id)
+        if import_limit_reached(check_session):
+            return {"inserted": False, "skipped": True, "reason": "storage_cutoff"}
+        match_exists = check_session.scalar(select(Match.gameId).where(Match.riot_match_id == match_id))
         if match_exists and not refresh_existing:
             logger.info(
                 "Skipping ingest task; match already exists "
@@ -239,30 +98,26 @@ def ingest_match(
             }
 
     async def _fetch_match_and_timeline() -> tuple[dict[str, Any], dict[str, Any]]:
-        redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
-        rate_limiter = RiotDualBucketRateLimiter(redis_client)
-        try:
-            await _acquire_rate_limit_slot(rate_limiter, normalized_region)
-            async with RiotClient(
-                settings.riot_api_key.get_secret_value(),
-                rate_limiter=rate_limiter,
-            ) as riot_client:
-                match_payload = await riot_client.get_match(match_id, normalized_region)
-                timeline_payload = await riot_client.get_timeline(match_id, normalized_region)
-            return match_payload, timeline_payload
-        finally:
-            await redis_client.aclose()
+        async with RiotClient(
+            settings.riot_api_key.get_secret_value(),
+            redis_url=settings.redis_url,
+            background=background,
+        ) as riot_client:
+            match_payload = await riot_client.get_match(match_id, normalized_region)
+            timeline_payload = await riot_client.get_timeline(match_id, normalized_region)
+        return match_payload, timeline_payload
 
     try:
         # Steps 2-5 are wrapped together in one try/except:
-        # 2) call rate_limiter.acquire(region)
+        # 2) RiotClient reserves each HTTP request against the shared quota.
         # 3) fetch match + timeline via RiotClient
         # 4) validate with DTOs
         # 5) write to DB via sync SQLAlchemy upsert ops
         match_payload, timeline_payload = asyncio.run(_fetch_match_and_timeline())
 
+        validate_payloads(match_id, match_payload, timeline_payload)
         match_dto = MatchDTO.model_validate(match_payload)
-        validated_timeline = _validate_timeline_payload(timeline_payload)
+        validated_timeline = validate_timeline_payload(timeline_payload)
 
         if match_dto.info.gameId != game_id:
             raise ValueError(
@@ -270,10 +125,12 @@ def ingest_match(
             )
 
         with SyncSessionFactory() as session:
-            inserted = upsert_match_sync(session, match_dto)
+            if import_limit_reached(session):
+                return {"inserted": False, "skipped": True, "reason": "storage_cutoff"}
+            game_id, inserted = store_match(session, match_dto, match_id, timeline_payload)
             refreshed = False
             if not inserted and not refresh_existing:
-                session.rollback()
+                session.commit()
                 return {
                     "match_id": match_id,
                     "region": normalized_region,
@@ -284,16 +141,13 @@ def ingest_match(
             if not inserted and refresh_existing:
                 refreshed = True
 
-            upsert_participants_sync(session, game_id, match_dto.participants)
-            upsert_timeline_frames_sync(session, game_id, validated_timeline)
+            upsert_participants_sync(session, game_id, match_dto.participants, new_match=inserted)
+            upsert_timeline_frames_sync(session, game_id, validated_timeline, new_match=inserted)
 
             # Step 6: commit.
             session.commit()
 
-        for participant in match_dto.participants:
-            participant_puuid = participant.puuid.strip()
-            if participant_puuid:
-                _invalidate_profile_cache_sync(participant_puuid)
+        invalidate_profiles(settings.redis_url, [p.puuid for p in match_dto.participants], game_id)
     except RiotRateLimitedError as exc:
         countdown = 2 ** self.request.retries * 30
         logger.warning(
@@ -393,6 +247,8 @@ def ingest_summoner_matches(
     since_match_id: str | None = None,
     include_existing: bool = False,
     dispatch_queue: str = "ingestion",
+    scheduled: bool = False,
+    automatic: bool = False,
 ) -> dict[str, Any]:
     """Orchestrate match ingestion by dispatching one task per new match ID.
 
@@ -418,23 +274,39 @@ def ingest_summoner_matches(
         raise ValueError("dispatch_queue cannot be empty.")
 
     normalized_since_match_id: str | None = None
-    cursor_game_id: int | None = None
     if since_match_id is not None:
         normalized_since_match_id = since_match_id.strip()
         if not normalized_since_match_id:
             raise ValueError("since_match_id cannot be empty when provided.")
-        cursor_game_id = _extract_game_id(normalized_since_match_id)
+        normalized_since_match_id = canonical_id(normalized_since_match_id)
+
+    background = normalized_dispatch_queue != "priority_ingestion"
+    window = {}
+    if automatic:
+        with SyncSessionFactory() as session:
+            if import_limit_reached(session):
+                return {"dispatched_count": 0, "dispatched_tasks": [], "cursor_updated": False,
+                        "reason": "storage_cutoff"}
+            latest = session.scalar(select(func.max(Match.gameStartTimestamp)).join(
+                MatchParticipant, MatchParticipant.gameId == Match.gameId
+            ).where(MatchParticipant.puuid == normalized_puuid, Match.queueId == queue))
+        if latest:
+            # Overlap covers a delayed result. Existing qualified IDs are skipped below.
+            window["start_time"] = max(0, latest // 1000 - 7200)
+        else:
+            count = min(count, 5)
 
     async def _fetch_match_ids() -> list[str]:
         async with RiotClient(
             settings.riot_api_key.get_secret_value(),
-            redis_url=settings.redis_url,
+            redis_url=settings.redis_url, background=background,
         ) as riot_client:
             return await riot_client.get_match_ids(
                 puuid=normalized_puuid,
                 region=normalized_region,
                 count=count,
                 queue=queue,
+                **window,
             )
 
     try:
@@ -496,107 +368,52 @@ def ingest_summoner_matches(
             raise self.retry(exc=exc, countdown=countdown, max_retries=MAX_RETRIES)
         raise
 
-    cursor_found = False
-    candidate_match_ids = fetched_match_ids
-    if normalized_since_match_id is not None:
-        try:
-            cursor_index = fetched_match_ids.index(normalized_since_match_id)
-            candidate_match_ids = fetched_match_ids[:cursor_index]
-            cursor_found = True
-        except ValueError:
-            # Cursor not present in the fetched window; treat all fetched IDs as candidates.
-            candidate_match_ids = fetched_match_ids
-            logger.info(
-                "since_match_id not found in fetched window; using full fetched set "
-                "(puuid=%s, region=%s, since_match_id=%s, fetched_count=%s)",
-                normalized_puuid,
-                normalized_region,
-                normalized_since_match_id,
-                len(fetched_match_ids),
-            )
-
-    ordered_game_ids: list[int] = []
-    game_id_to_match_id: dict[int, str] = {}
-
-    for candidate_match_id in candidate_match_ids:
-        try:
-            candidate_game_id = _extract_game_id(candidate_match_id)
-        except ValueError:
-            logger.warning(
-                "Skipping malformed match ID while orchestrating ingestion "
-                "(puuid=%s, region=%s, match_id=%s)",
-                normalized_puuid,
-                normalized_region,
-                candidate_match_id,
-            )
-            continue
-
-        if candidate_game_id not in game_id_to_match_id:
-            ordered_game_ids.append(candidate_game_id)
-            game_id_to_match_id[candidate_game_id] = candidate_match_id
-
-    existing_game_ids: set[int] = set()
-    if ordered_game_ids:
+    # A cursor may have been queued without the match ever being committed.
+    # Check the whole window in one indexed lookup, including the cursor itself.
+    keys = list(dict.fromkeys(canonical_id(mid) for mid in fetched_match_ids))
+    existing_game_ids = set()
+    if keys:
         with SyncSessionFactory() as session:
-            existing_game_ids = set(
-                session.scalars(
-                    select(Match.gameId).where(Match.gameId.in_(ordered_game_ids))
-                ).all()
+            existing_game_ids = set(session.scalars(
+                select(Match.riot_match_id).where(Match.riot_match_id.in_(keys))
+            ))
+            # Legacy games lack platform keys. Require the exact requesting
+            # participant as well as a unique suffix in this Riot history.
+            by_number: dict[int, list[str]] = {}
+            for key in keys:
+                by_number.setdefault(int(key.split("_")[1]), []).append(key)
+            legacy = session.scalars(
+                select(Match.gameId).join(MatchParticipant)
+                .where(Match.riot_match_id.is_(None), Match.gameId.in_(by_number.keys()),
+                       MatchParticipant.puuid == normalized_puuid)
             )
+            for number in legacy:
+                candidates = by_number.get(number, [])
+                if len(candidates) == 1:
+                    existing_game_ids.add(candidates[0])
+    cursor_found = normalized_since_match_id in keys and normalized_since_match_id in existing_game_ids
+    # Also recover any uncommitted games behind a successfully stored cursor.
+    candidate_match_ids = keys
+    new_match_ids = [mid for mid in candidate_match_ids if mid not in existing_game_ids]
+    target_match_ids = candidate_match_ids if include_existing else new_match_ids
 
-    if normalized_since_match_id is not None and cursor_game_id is not None and cursor_game_id not in existing_game_ids:
-        cursor_found = False
-        candidate_match_ids = fetched_match_ids
-        ordered_game_ids = []
-        game_id_to_match_id = {}
-
-        for candidate_match_id in candidate_match_ids:
-            try:
-                candidate_game_id = _extract_game_id(candidate_match_id)
-            except ValueError:
-                logger.warning(
-                    "Skipping malformed match ID while rebuilding candidate list "
-                    "(puuid=%s, region=%s, match_id=%s)",
-                    normalized_puuid,
-                    normalized_region,
-                    candidate_match_id,
-                )
-                continue
-
-            if candidate_game_id not in game_id_to_match_id:
-                ordered_game_ids.append(candidate_game_id)
-                game_id_to_match_id[candidate_game_id] = candidate_match_id
-
+    # Leave the cursor untouched if storage filled while this batch was queued.
+    if scheduled and target_match_ids:
         with SyncSessionFactory() as session:
-            existing_game_ids = set(
-                session.scalars(
-                    select(Match.gameId).where(Match.gameId.in_(ordered_game_ids))
-                ).all()
-            )
-
-        logger.warning(
-            "Stored cursor missing from DB; treating refresh window as uncached "
-            "(puuid=%s, region=%s, since_match_id=%s)",
-            normalized_puuid,
-            normalized_region,
-            normalized_since_match_id,
-        )
-
-    if include_existing:
-        target_match_ids = [game_id_to_match_id[game_id] for game_id in ordered_game_ids]
-    else:
-        target_match_ids = [
-            game_id_to_match_id[game_id]
-            for game_id in ordered_game_ids
-            if game_id not in existing_game_ids
-        ]
+            if import_limit_reached(session):
+                return {
+                    "dispatched_count": 0,
+                    "dispatched_tasks": [],
+                    "cursor_updated": False,
+                    "reason": "storage_cutoff",
+                }
 
     dispatched_tasks: list[dict[str, str]] = []
     for i, target_match_id in enumerate(target_match_ids):
         countdown = i * 3
         async_result = ingest_match.apply_async(
             args=[target_match_id, normalized_region],
-            kwargs={"refresh_existing": include_existing},
+            kwargs={"refresh_existing": include_existing, "background": background},
             countdown=countdown,
             queue=normalized_dispatch_queue,
         )
@@ -608,12 +425,7 @@ def ingest_summoner_matches(
             }
         )
 
-    new_match_ids = [
-        game_id_to_match_id[game_id]
-        for game_id in ordered_game_ids
-        if game_id not in existing_game_ids
-    ]
-    newest_match_id_in_batch = new_match_ids[0] if new_match_ids else None
+    newest_match_id_in_batch = keys[0] if new_match_ids else None
     cursor_updated = False
     if newest_match_id_in_batch is not None:
         with SyncSessionFactory() as session:
@@ -683,12 +495,15 @@ def ingest_summoner_matches(
 )
 def retry_failed_ingestions() -> dict[str, Any]:
     """Periodic task: re-dispatch failed ingestions that are less than 7 days old."""
-    from datetime import timezone, timedelta
+    from datetime import timedelta
+
     from sqlalchemy import delete
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    cutoff = datetime.now(UTC) - timedelta(days=7)
 
     with SyncSessionFactory() as session:
+        if import_limit_reached(session):
+            return {"retried": 0, "expired_deleted": 0, "reason": "storage_cutoff"}
         rows = session.execute(
             select(FailedIngestion).where(FailedIngestion.failed_at >= cutoff)
         ).scalars().all()

@@ -45,6 +45,10 @@ export function buildSummonerProfilePath({
   gameName?: string | null;
   tagLine?: string | null;
 }): string {
+  // The ASCII slugger would collapse distinct international names to the same URL.
+  if (puuid && /[^\x00-\x7f]/.test((gameName ?? "") + (tagLine ?? ""))) {
+    return `/summoner/${puuid}`;
+  }
   if (region && gameName && tagLine) {
     return `/summoners/${formatSummonerRegion(region)}/${buildRiotIdSlug(gameName, tagLine)}`;
   }

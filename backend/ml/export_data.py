@@ -4,11 +4,9 @@ from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 import pandas as pd
+from config import settings
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError
-
-from config import settings
-
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"

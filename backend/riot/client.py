@@ -4,17 +4,16 @@ import argparse
 import asyncio
 import json
 import os
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
-from redis.asyncio import Redis
-
 from metrics import record_riot_api_request
 from models import SummonerDTO
 from models.riot_dtos import AccountDTO, LeagueEntryDTO
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from riot.rate_limiter import RiotDualBucketRateLimiter
-
 
 PLATFORM_TO_REGIONAL_CLUSTER = {
     # Americas
@@ -45,6 +44,10 @@ REGIONAL_CLUSTERS = {"americas", "asia", "europe", "sea"}
 
 class RiotAPIError(Exception):
     """Base exception for Riot API client errors."""
+
+
+class RiotPayloadError(RiotAPIError, ValueError):
+    """A successful Riot response contained an unexpected JSON structure."""
 
 
 class RiotMatchNotFoundError(RiotAPIError):
@@ -89,6 +92,12 @@ def regional_base_url(region: str) -> str:
     return f"https://{cluster}.api.riotgames.com"
 
 
+def account_base_url(region: str) -> str:
+    """Account-V1 serves SEA identities via Asia. Match-V5 still uses SEA."""
+    cluster = normalize_regional_cluster(region)
+    return regional_base_url("asia" if cluster == "sea" else cluster)
+
+
 class RiotClient:
     """Async Riot API HTTP client with auth header and default timeout."""
 
@@ -98,6 +107,7 @@ class RiotClient:
         *,
         rate_limiter: RiotDualBucketRateLimiter | None = None,
         redis_url: str | None = None,
+        background: bool = False,
     ) -> None:
         self.client = httpx.AsyncClient(
             headers={"X-Riot-Token": api_key},
@@ -108,7 +118,7 @@ class RiotClient:
         if rate_limiter is None:
             limiter_redis_url = redis_url or os.getenv("REDIS_URL", "redis://redis:6379/0")
             self._owned_redis = Redis.from_url(limiter_redis_url, decode_responses=True)
-            self.rate_limiter = RiotDualBucketRateLimiter(self._owned_redis)
+            self.rate_limiter = RiotDualBucketRateLimiter(self._owned_redis, background=background)
         else:
             self.rate_limiter = rate_limiter
 
@@ -201,12 +211,21 @@ class RiotClient:
             await self._acquire_rate_limit_slot(region)
             response = await self.client.get(url, params=params)
             record_riot_api_request(response.status_code)
+            if self._owned_redis is not None and response.status_code in (401, 403):
+                # Pause new automatic batches after a denied key. Interactive
+                # calls remain available to verify a replacement.
+                try:
+                    await self._owned_redis.setex("farsight:ops:v1:riot-denied", 600, response.status_code)
+                except RedisError:
+                    pass
 
             if response.status_code != 429:
                 await self._maybe_sleep_near_server_limit(response)
                 return response
 
-            await asyncio.sleep(self._retry_after_seconds(response))
+            delay = max(1.0, self._retry_after_seconds(response))
+            await self.rate_limiter.cooldown(delay)
+            await asyncio.sleep(delay)
 
     async def get_summoner_by_riot_id(
         self,
@@ -218,7 +237,7 @@ class RiotClient:
         platform = region.strip().lower()
 
         account_url = (
-            f"{regional_base_url(platform)}"
+            f"{account_base_url(platform)}"
             f"/riot/account/v1/accounts/by-riot-id/{quote(game_name, safe='')}/{quote(tag_line, safe='')}"
         )
         account_response = await self._get_with_rate_limit(url=account_url, region=platform)
@@ -267,7 +286,7 @@ class RiotClient:
             raise ValueError("puuid cannot be empty")
 
         account_url = (
-            f"{regional_base_url(region)}"
+            f"{account_base_url(region)}"
             f"/riot/account/v1/accounts/by-puuid/{quote(normalized_puuid, safe='')}"
         )
         response = await self._get_with_rate_limit(url=account_url, region=region)
@@ -298,9 +317,42 @@ class RiotClient:
 
         payload = response.json()
         if not isinstance(payload, list):
-            raise ValueError("Riot league entries response was not a list.")
+            raise RiotPayloadError("Riot league entries response was not a list.")
 
         return [LeagueEntryDTO.model_validate(entry) for entry in payload]
+
+    async def ranked_candidates(self, region: str, tier: str, division: str, page: int) -> list[str]:
+        """Return active Solo/Duo ladder PUUIDs using the shared Riot limiter."""
+        if region not in PLATFORM_TO_REGIONAL_CLUSTER:
+            raise ValueError("Unknown Riot platform")
+        route = f"/lol/league/v4/entries/RANKED_SOLO_5x5/{tier}/{division}"
+        response = await self._get_with_rate_limit(
+            url=platform_base_url(region) + route, region=region, params={"page": page}
+        )
+        response.raise_for_status()
+        return [
+            row["puuid"] for row in response.json()
+            if row.get("puuid") and not row.get("inactive")
+        ]
+
+    async def get_active_game(self, puuid: str, region: str) -> dict[str, Any] | None:
+        """Spectator v5 uses the player's platform and encrypted PUUID."""
+        platform_to_regional_cluster(region)  # Reject unknown hosts before sending the key.
+        url = f"{platform_base_url(region)}/lol/spectator/v5/active-games/by-summoner/{quote(puuid, safe='')}"
+        response = await self._get_with_rate_limit(url=url, region=region)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not payload.get("gameId"):
+            raise ValueError("Invalid active game response")
+        return payload
+
+    async def get_masteries(self, puuid: str, region: str) -> list[dict]:
+        url = f"{platform_base_url(region)}/lol/champion-mastery/v4/champion-masteries/by-puuid/{quote(puuid, safe='')}/top"
+        response = await self._get_with_rate_limit(url=url, region=region, params={"count": 10})
+        response.raise_for_status()
+        return response.json()
 
     async def get_match_ids(
         self,
@@ -308,6 +360,7 @@ class RiotClient:
         region: str,
         count: int = 20,
         queue: int = 420,
+        start_time: int | None = None,
     ) -> list[str]:
         """Return match IDs for a player from the regional match-v5 endpoint."""
         if count < 1 or count > 100:
@@ -324,6 +377,7 @@ class RiotClient:
                 "start": 0,
                 "count": count,
                 "queue": queue,
+                **({"startTime": start_time} if start_time is not None else {}),
             },
         )
         response.raise_for_status()
@@ -354,17 +408,19 @@ class RiotClient:
 
     async def get_match(self, match_id: str, region: str) -> dict[str, Any]:
         """Fetch raw match payload from match-v5; caller performs DTO validation."""
+        region = match_id.split("_")[0].lower() if "_" in match_id else region
         match_url = f"{regional_base_url(region)}/lol/match/v5/matches/{quote(match_id, safe='')}"
         response = await self._get_with_rate_limit(url=match_url, region=region)
         self._handle_match_endpoint_errors(response, resource_name=f"Match '{match_id}'")
 
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError("Riot match response was not a JSON object.")
+            raise RiotPayloadError("Riot match response was not a JSON object.")
         return payload
 
     async def get_timeline(self, match_id: str, region: str) -> dict[str, Any]:
         """Fetch raw timeline payload from match-v5; caller performs DTO validation."""
+        region = match_id.split("_")[0].lower() if "_" in match_id else region
         timeline_url = (
             f"{regional_base_url(region)}"
             f"/lol/match/v5/matches/{quote(match_id, safe='')}/timeline"
@@ -374,10 +430,10 @@ class RiotClient:
 
         payload = response.json()
         if not isinstance(payload, dict):
-            raise ValueError("Riot timeline response was not a JSON object.")
+            raise RiotPayloadError("Riot timeline response was not a JSON object.")
         return payload
 
-    async def __aenter__(self) -> "RiotClient":
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:

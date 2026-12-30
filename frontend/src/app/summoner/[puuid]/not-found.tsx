@@ -15,7 +15,7 @@ export default function SummonerNotFound() {
       <div className="flex flex-col gap-2">
         <h1 className="text-2xl font-bold text-white">Summoner Not Found</h1>
         <p className="text-dim text-sm max-w-sm">
-          This summoner doesn't exist in our database yet. Search for them to
+          This summoner doesn&apos;t exist in our database yet. Search for them to
           start tracking their stats.
         </p>
       </div>

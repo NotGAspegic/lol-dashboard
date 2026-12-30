@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AreaChart,
@@ -14,7 +15,7 @@ import {
   ReferenceArea,
   ReferenceLine,
 } from "recharts";
-import { getGoldCurves, getChampionStats, GoldCurvePoint } from "@/lib/api";
+import { getGoldCurves, getChampionStats } from "@/lib/api";
 import Skeleton from "@/components/ui/Skeleton";
 
 
@@ -64,28 +65,7 @@ function useChampionOptions(puuid: string) {
   return data ?? [];
 }
 
-function useChampionName(championId: number): string {
-  const [name, setName] = useState("");
-  useEffect(() => {
-    if (!championId) return;
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const found = Object.values(champions).find(
-          (c) => parseInt(c.key) === championId
-        );
-        if (found) setName(found.name);
-      })
-      .catch(() => {});
-  }, [championId]);
-  return name;
-}
+
 
 export default function GoldCurveChart({ puuid }: GoldCurveChartProps) {
   const [selectedChampion, setSelectedChampion] = useState<number | undefined>(
@@ -94,6 +74,7 @@ export default function GoldCurveChart({ puuid }: GoldCurveChartProps) {
   const [brushStart, setBrushStart] = useState(0);
   const [brushEnd, setBrushEnd] = useState(35);
 
+  const names = useChampionCatalog().data?.names;
   const champions = useChampionOptions(puuid);
 
   const { data, isLoading, isError } = useQuery({
@@ -118,7 +99,7 @@ export default function GoldCurveChart({ puuid }: GoldCurveChartProps) {
   const indexOfMinute = (minute: number) => {
     if (!data) return 0;
     const idx = data.findIndex((d) => d.minute >= minute);
-    return idx === -1 ? data.length - 1 : idx;
+    return idx === -1 ? data.length : idx;
   };
 
   const setPhase = (phase: "early" | "mid" | "late") => {
@@ -135,28 +116,31 @@ export default function GoldCurveChart({ puuid }: GoldCurveChartProps) {
         <span className="text-dim text-xs font-mono">Champion:</span>
         <select
           value={selectedChampion ?? ""}
-          onChange={(e) =>
+          onChange={(e) => {
+            setBrushStart(0);
+            setBrushEnd(35);
             setSelectedChampion(
               e.target.value === "" ? undefined : parseInt(e.target.value)
-            )
-          }
+            );
+          }}
           className="bg-surface2 border border-primary/20 rounded px-3 py-1 text-white text-xs font-mono focus:outline-none focus:border-primary/50"
         >
           <option value="">All Champions</option>
-          {champions.slice(0, 15).map((c) => (
+          {champions.map((c) => (
             <option key={c.championId} value={c.championId}>
-              ID {c.championId} ({c.games}g)
+              {names?.[c.championId] ?? `#${c.championId}`} ({c.games}g)
             </option>
           ))}
         </select>
       </div>
 
       {/* Phase quick-select */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <span className="text-dim text-xs font-mono">Phase:</span>
         {(["early", "mid", "late"] as const).map((phase) => (
           <button
             key={phase}
+            disabled={phase !== "early" && indexOfMinute(phase === "mid" ? 15 : 25) >= data.length}
             onClick={() => setPhase(phase)}
             className="text-xs font-mono px-2 py-1 rounded border border-primary/20 text-dim hover:text-white hover:border-primary/40 transition-colors capitalize"
           >
@@ -246,8 +230,8 @@ export default function GoldCurveChart({ puuid }: GoldCurveChartProps) {
             stroke="rgba(30,155,232,0.3)"
             fill="rgba(10,22,40,0.8)"
             travellerWidth={8}
-            startIndex={brushStart}
-            endIndex={brushEnd}
+            startIndex={Math.min(brushStart, data.length - 1)}
+            endIndex={Math.min(brushEnd, data.length - 1)}
             onChange={(range) => {
               if (range.startIndex !== undefined) setBrushStart(range.startIndex);
               if (range.endIndex !== undefined) setBrushEnd(range.endIndex);

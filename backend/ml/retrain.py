@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ml.export_data import main as export_data_main
 from ml.model_registry import (
@@ -70,7 +71,7 @@ def _retrain_single_model(
 
     artifacts = train_fn()
     should_update = _should_update(previous_auc, artifacts.test_auc, min_improvement)
-    trained_at = datetime.now(timezone.utc).isoformat()
+    trained_at = datetime.now(UTC).isoformat()
 
     result = ModelRetrainResult(
         model_name=model_name,

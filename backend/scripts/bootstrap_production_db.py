@@ -6,8 +6,9 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
-
+from sqlalchemy.exc import ProgrammingError
 
 ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = ROOT / "alembic.ini"
@@ -131,20 +132,21 @@ def ensure_timeline_hypertable(connection) -> None:
         """,
     ]
 
-    last_error: Exception | None = None
-    for statement in statements:
-        try:
-            connection.execute(text(statement))
-            print("Created hypertable for match_timeline_frames.")
-            return
-        except Exception as exc:  # pragma: no cover - fallback path depends on extension version
-            last_error = exc
-
-    if last_error is not None:
-        raise last_error
+    try:
+        # Older TimescaleDB releases lack by_range. A savepoint keeps the
+        # surrounding transaction usable after PostgreSQL rejects that call.
+        with connection.begin_nested():
+            connection.execute(text(statements[0]))
+    except ProgrammingError as exc:
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+        if sqlstate != "42883":  # undefined_function
+            raise
+        connection.execute(text(statements[1]))
+    print("Created hypertable for match_timeline_frames.")
 
 
 def main() -> None:
+    load_dotenv(ROOT / ".env")
     parser = build_parser()
     args = parser.parse_args()
 

@@ -1,3 +1,5 @@
+import { useMemo, useSyncExternalStore } from "react";
+
 export const FAVORITE_SUMMONERS_KEY = "farsight.favoriteSummoners";
 export const FAVORITE_SUMMONERS_EVENT = "farsight:favorite-summoners";
 
@@ -89,4 +91,12 @@ export function toggleFavoriteSummoner(identity: FavoriteSummonerIdentity): Favo
 
   writeFavoriteSummoners(nextFavorites);
   return nextFavorites;
+}
+
+export function useFavorites() {
+  const snapshot = useSyncExternalStore(subscribeToFavoriteSummonersStore, readFavoriteSummonersSnapshot, () => "[]");
+  return useMemo(() => {
+    try { return normalizeFavorites(JSON.parse(snapshot)); }
+    catch { return []; }
+  }, [snapshot]);
 }

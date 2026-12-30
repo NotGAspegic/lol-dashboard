@@ -1,30 +1,36 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+import asyncio
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi.responses import JSONResponse
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select,func, case, or_, text
-from sqlalchemy.orm import aliased
-from models.db import Summoner, Match, MatchParticipant, RankSnapshot
-from sqlalchemy.ext.asyncio import AsyncSession
 from celery.result import AsyncResult
-
+from database_sync import DEFAULT_IMPORT_LIMIT_MB
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
+from models.db import Match, MatchParticipant, RankSnapshot, Summoner
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from redis.exceptions import RedisError
+from riot.client import PLATFORM_TO_REGIONAL_CLUSTER
+from sqlalchemy import case, func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from utils.cache import cache_get, cache_set
+from utils.operations import OPS
 from utils.riot_identity import build_riot_id_slug, normalize_region_for_lookup
+
+from api import analytics, champions, coach, live, profile_history, review
+from api.dependencies import DB_SESSION
 
 try:
     from ..config import settings
-    from ..database import get_db_session, test_connection
+    from ..database import test_connection
     from ..db.ops import upsert_rank_snapshots
-    from ..models.db import RankSnapshot, Summoner
     from ..ml.model_registry import (
         DRAFT_FEATURES_PATH,
         DRAFT_MODEL_PATH,
@@ -32,16 +38,16 @@ try:
         TILT_MODEL_PATH,
         load_model_registry,
     )
-    from ..ml.predictors.tilt_predictor import predict_tilt as run_tilt_prediction
     from ..ml.predictors.draft_predictor import predict_draft_win as run_draft_prediction
+    from ..ml.predictors.tilt_predictor import predict_tilt as run_tilt_prediction
+    from ..models.db import RankSnapshot, Summoner
     from ..riot.client import RiotClient
     from ..worker.celery_app import celery_app
     from ..worker.tasks.refresh import onboard_summoner, refresh_summoner
 except ImportError:
     from config import settings
-    from database import get_db_session, test_connection
+    from database import test_connection
     from db.ops import upsert_rank_snapshots
-    from models.db import RankSnapshot, Summoner
     from ml.model_registry import (
         DRAFT_FEATURES_PATH,
         DRAFT_MODEL_PATH,
@@ -49,8 +55,9 @@ except ImportError:
         TILT_MODEL_PATH,
         load_model_registry,
     )
-    from ml.predictors.tilt_predictor import predict_tilt as run_tilt_prediction
     from ml.predictors.draft_predictor import predict_draft_win as run_draft_prediction
+    from ml.predictors.tilt_predictor import predict_tilt as run_tilt_prediction
+    from models.db import RankSnapshot, Summoner
     from riot.client import RiotClient
     from worker.celery_app import celery_app
     from worker.tasks.refresh import onboard_summoner, refresh_summoner
@@ -60,6 +67,12 @@ logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
+router.include_router(coach.router)
+router.include_router(analytics.router)
+router.include_router(champions.router)
+router.include_router(review.router)
+router.include_router(profile_history.router)
+router.include_router(live.router)
 
 
 class SummonerResponse(BaseModel):
@@ -75,6 +88,7 @@ class SummonerResponse(BaseModel):
     game_name: str | None = None
     tag_line: str | None = None
     riot_id_slug: str | None = None
+    preview: bool = False
 
 
 class SummonerSuggestionResponse(BaseModel):
@@ -138,6 +152,8 @@ class DraftPredictionRequest(BaseModel):
     def validate_team_champion_ids(cls, value: list[int]) -> list[int]:
         if len(value) != 5:
             raise ValueError("must contain exactly 5 champion ids")
+        if any(champ <= 0 for champ in value):
+            raise ValueError('champion IDs must be positive')
         if len(set(value)) != len(value):
             raise ValueError("must not contain duplicate champion ids")
         return value
@@ -258,18 +274,64 @@ async def health(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/leaderboard")
+async def tracked_leaderboard(
+    request: Request,
+    region: Literal[
+        "na1", "euw1", "kr", "eun1", "jp1", "br1", "la1", "la2",
+        "me1", "oc1", "ru", "sg2", "tr1", "tw2", "vn2",
+    ] | None = None,
+    session: AsyncSession = DB_SESSION,
+) -> list[dict[str, Any]]:
+    """Top tracked Solo/Duo snapshots with the latest five stored results."""
+    cache = request.app.state.redis
+    key = f"leaderboard:v1:{region or 'all'}"
+    cached = await cache_get(cache, key)
+    if cached is not None:
+        return cached
+    # Limit before joining match history so each lookup uses the participant index.
+    result = await session.execute(text("""
+        WITH latest AS (
+            SELECT DISTINCT ON (puuid) puuid, tier, rank, league_points, wins, losses
+            FROM rank_snapshots WHERE queue_type = 'RANKED_SOLO_5x5'
+            ORDER BY puuid, captured_at DESC, id DESC
+        ), leaders AS (
+            SELECT s.puuid, s.game_name, s.tag_line, s.region, s."profileIconId",
+                   r.tier, r.rank, r.league_points, r.wins, r.losses,
+                   row_number() OVER (ORDER BY
+                     array_position(ARRAY['CHALLENGER','GRANDMASTER','MASTER','DIAMOND',
+                        'EMERALD','PLATINUM','GOLD','SILVER','BRONZE','IRON'], r.tier::text),
+                     array_position(ARRAY['I','II','III','IV'], r.rank::text),
+                     r.league_points DESC, r.wins DESC, s.puuid) AS position
+            FROM latest r JOIN summoners s USING (puuid)
+            WHERE s.game_name IS NOT NULL AND s.tag_line IS NOT NULL
+              AND (CAST(:region AS text) IS NULL OR s.region = :region)
+            ORDER BY position LIMIT 25
+        )
+        SELECT l.*, ARRAY(
+            SELECT p.win FROM match_participants p JOIN matches m USING ("gameId")
+            WHERE p.puuid = l.puuid AND m."queueId" = 420
+            ORDER BY m."gameStartTimestamp" DESC LIMIT 5
+        ) AS recent FROM leaders l ORDER BY l.position
+    """), {"region": region})
+    rows = [dict(row) for row in result.mappings()]
+    await cache_set(cache, key, rows, ttl=120)
+    return rows
+
+
 @router.get("/summoners/suggest", response_model=list[SummonerSuggestionResponse])
 async def suggest_summoners(
-    query: str = Query(min_length=1),
+    query: str = Query(min_length=1, max_length=128),
     region: str | None = None,
     limit: int = Query(default=5, ge=1, le=10),
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> list[SummonerSuggestionResponse]:
     normalized_query = query.strip().lower()
     if len(normalized_query) < 2:
         return []
 
     riot_id_expr = func.concat(Summoner.game_name, "#", Summoner.tag_line)
+    normalized_query = normalized_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     contains_pattern = f"%{normalized_query}%"
     prefix_pattern = f"{normalized_query}%"
 
@@ -321,7 +383,7 @@ async def suggest_summoners(
 async def get_summoner(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> SummonerResponse:
     redis = getattr(request.app.state, "redis", None)
     cache_key = f"summoner:{puuid}"
@@ -340,6 +402,9 @@ async def get_summoner(
     t0 = time.perf_counter()
     summoner = await session.scalar(select(Summoner).where(Summoner.puuid == puuid))
     if summoner is None:
+        preview = await cache_get(redis, f"live-profile:{puuid}") if redis else None
+        if preview:
+            return SummonerResponse(**preview)
         raise HTTPException(status_code=404, detail="summoner not found")
     logger.debug("summoner loaded from DB in %.1fms", (time.perf_counter() - t0) * 1000)
 
@@ -381,7 +446,8 @@ async def get_summoner(
 async def get_summoner_by_riot_id_slug(
     region: str,
     riot_id_slug: str,
-    session: AsyncSession = Depends(get_db_session),
+    request: Request,
+    session: AsyncSession = DB_SESSION,
 ) -> SummonerResponse:
     normalized_region = normalize_region_for_lookup(region)
     normalized_slug = riot_id_slug.strip().lower()
@@ -389,30 +455,38 @@ async def get_summoner_by_riot_id_slug(
     if not normalized_slug:
         raise HTTPException(status_code=404, detail="summoner not found")
 
+    key = f"riot-slug:{normalized_region}:{normalized_slug}"
+    cache = request.app.state.redis
+    hit = await cache_get(cache, key)
+    if hit is not None:
+        return SummonerResponse(**hit)
+
     summoner = await session.scalar(
         select(Summoner).where(
             Summoner.region == normalized_region,
-            func.lower(Summoner.riot_id_slug) == normalized_slug,
+            Summoner.riot_id_slug == normalized_slug,
         )
     )
     if summoner is None:
         raise HTTPException(status_code=404, detail="summoner not found")
 
-    return summoner
+    profile = SummonerResponse.model_validate(summoner)
+    await session.rollback()
+    await cache_set(cache, key, profile.model_dump(), ttl=300, owner=profile.puuid)
+    return profile
 
 
 def _normalize_regions(region: str) -> tuple[str, str]:
     """Return (regional_route, platform_route) for Riot API calls."""
-    normalized_region = region.strip().lower()
-    if not normalized_region:
-        raise ValueError("region cannot be empty.")
-
-    if normalized_region in {"americas", "asia", "europe", "sea"}:
-        platform_region = settings.riot_platform.strip().lower()
-    else:
-        platform_region = normalized_region
-
-    return normalized_region, platform_region
+    platform = normalize_region_for_lookup(region)
+    if platform in {"americas", "asia", "europe", "sea"}:
+        default = settings.riot_platform.strip().lower()
+        if PLATFORM_TO_REGIONAL_CLUSTER.get(default) != platform:
+            raise ValueError("Choose a platform such as na1, euw1 or kr.")
+        platform = default
+    if platform not in PLATFORM_TO_REGIONAL_CLUSTER:
+        raise ValueError("Unknown Riot platform.")
+    return platform, platform
 
 
 def _normalize_task_status(raw_status: str) -> Literal["PENDING", "STARTED", "SUCCESS", "FAILURE"]:
@@ -433,7 +507,7 @@ def _serialize_task_result(value: Any) -> Any:
 
     try:
         return jsonable_encoder(value)
-    except Exception:
+    except (TypeError, ValueError, RecursionError):
         return str(value)
 
 
@@ -446,7 +520,7 @@ REFRESH_RATE_LIMIT_SECONDS = 300  # 5 minutes
 async def refresh_summoner_endpoint(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Manually trigger an incremental match refresh for a summoner."""
     summoner = await session.scalar(select(Summoner).where(Summoner.puuid == puuid))
@@ -457,15 +531,15 @@ async def refresh_summoner_endpoint(
     redis_client = getattr(request.app.state, "redis", None)
     if redis_client is not None:
         rate_key = f"refresh_limit:{puuid}"
-        already_refreshing = await redis_client.get(rate_key)
-        if already_refreshing:
+        reserved = await redis_client.set(rate_key, "1", nx=True, ex=REFRESH_RATE_LIMIT_SECONDS)
+        if not reserved:
             raise HTTPException(
                 status_code=429,
                 detail="refresh already triggered recently, please wait 5 minutes",
             )
-        await redis_client.setex(rate_key, REFRESH_RATE_LIMIT_SECONDS, "1")
 
-    async_result = refresh_summoner.delay(
+
+    async_result = await asyncio.to_thread(refresh_summoner.delay,
         puuid,
         summoner.region,
         dispatch_queue="priority_ingestion",
@@ -492,7 +566,7 @@ async def refresh_summoner_endpoint(
 )
 async def search_summoner(
     payload: SummonerSearchRequest,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Queue onboarding or refresh task and return task metadata immediately."""
     normalized_game_name = payload.game_name.strip()
@@ -528,26 +602,13 @@ async def search_summoner(
             raise HTTPException(status_code=503, detail="riot service unavailable") from exc
         raise HTTPException(status_code=502, detail="failed to resolve summoner") from exc
 
-    existing_puuid = await session.scalar(
-            select(Summoner.puuid).where(Summoner.puuid == summoner_dto.puuid)
-        )
-
-    if existing_puuid is not None:
-        existing_summoner = await session.scalar(
-            select(Summoner).where(Summoner.puuid == summoner_dto.puuid)
-        )
-        if existing_summoner is not None:
-            existing_summoner.game_name = summoner_dto.gameName or existing_summoner.game_name
-            existing_summoner.tag_line = summoner_dto.tagLine or existing_summoner.tag_line
-            if summoner_dto.gameName and summoner_dto.tagLine:
-                existing_summoner.riot_id_slug = build_riot_id_slug(
-                    summoner_dto.gameName,
-                    summoner_dto.tagLine,
-                )
-            await session.commit()
-
-        # already tracked — return stored data immediately as 200
-        summoner = await session.scalar(select(Summoner).where(Summoner.puuid == summoner_dto.puuid))
+    summoner = await session.get(Summoner, summoner_dto.puuid)
+    if summoner is not None:
+        summoner.game_name = summoner_dto.gameName or summoner.game_name
+        summoner.tag_line = summoner_dto.tagLine or summoner.tag_line
+        if summoner.game_name and summoner.tag_line:
+            summoner.riot_id_slug = build_riot_id_slug(summoner.game_name, summoner.tag_line)
+        await session.commit()
         return JSONResponse(
             status_code=200,
             content={
@@ -562,7 +623,7 @@ async def search_summoner(
         )
 
     # new summoner — kick off onboarding
-    async_result = onboard_summoner.delay(
+    async_result = await asyncio.to_thread(onboard_summoner.delay,
         normalized_game_name,
         normalized_tag_line,
         normalized_region,
@@ -593,7 +654,7 @@ async def search_summoner(
 async def onboard_summoner_by_puuid(
     puuid: str,
     region: str = Query(..., min_length=1),
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Resolve a participant identity by puuid, then return ready/onboarding metadata."""
     normalized_puuid = puuid.strip()
@@ -660,7 +721,7 @@ async def onboard_summoner_by_puuid(
             },
         )
 
-    async_result = onboard_summoner.delay(
+    async_result = await asyncio.to_thread(onboard_summoner.delay,
         account.gameName,
         account.tagLine,
         normalized_region,
@@ -685,6 +746,83 @@ async def onboard_summoner_by_puuid(
             "region": normalized_region,
         },
     )
+
+@router.post("/summoners/{puuid}/import")
+async def import_participant(puuid: str, request: Request, region: str = "",
+                             session: AsyncSession = DB_SESSION):
+    """Only import a public spectator participant or a player from a saved match."""
+    redis = request.app.state.redis
+    key = f"participant-import:{puuid}"
+    async with redis.lock(key + ":lock", timeout=30, blocking_timeout=10):
+        if await session.scalar(select(Summoner.puuid).where(Summoner.puuid == puuid)):
+            return {"status": "ready"}
+        existing = await cache_get(redis, key)
+        if existing:
+            state = await asyncio.to_thread(lambda: AsyncResult(existing["task_id"], app=celery_app).state)
+            if state not in ("FAILURE", "REVOKED", "SUCCESS"):
+                return existing
+
+        preview = await cache_get(redis, f"live-profile:{puuid}")
+        if preview:
+            region = preview["region"]
+        elif not await session.scalar(select(MatchParticipant.id).where(
+                MatchParticipant.puuid == puuid).limit(1)):
+            raise HTTPException(404, "Player is no longer available. Reopen the roster.")
+        try:
+            _, platform = _normalize_regions(region)
+        except ValueError as exc:
+            raise HTTPException(422, "Unknown match region") from exc
+        size = await session.scalar(text("SELECT pg_database_size(current_database())"))
+        await session.rollback()
+        if size >= DEFAULT_IMPORT_LIMIT_MB * 1_000_000:
+            raise HTTPException(409, f"Import paused at the {DEFAULT_IMPORT_LIMIT_MB} MB storage cutoff.")
+        task = await asyncio.to_thread(
+            refresh_summoner.apply_async, args=[puuid, platform],
+            kwargs={"count": 20, "queue": 420, "dispatch_queue": "priority_ingestion", "scheduled": True},
+            queue="priority_ingestion",
+        )
+        result = {"status": "onboarding", "task_id": task.id}
+        await cache_set(redis, key, result, ttl=3600)
+        return result
+
+
+@router.get("/summoners/{puuid}/import")
+async def participant_progress(puuid: str, request: Request):
+    job = await cache_get(request.app.state.redis, f"participant-import:{puuid}")
+    if not job:
+        raise HTTPException(404, "Import status expired. Reload the profile.")
+    return await asyncio.to_thread(_participant_progress, job["task_id"])
+
+
+def _participant_progress(task_id: str):
+    # Read child results in one Redis round trip, without blocking the API event loop.
+    backend = celery_app.backend
+    for phase, next_id in (("profile", "fanout_task_id"), ("history", None)):
+        task = AsyncResult(task_id, app=celery_app)
+        if task.state in ("FAILURE", "REVOKED"):
+            return {"phase": "error"}
+        if not task.successful():
+            return {"phase": phase}
+        result = task.result or {}
+        if result.get("reason") == "storage_cutoff":
+            return {"phase": "storage"}
+        if result.get("not_found"):
+            return {"phase": "missing"}
+        if next_id:
+            if not result.get(next_id):
+                return {"phase": "error"}
+            task_id = result[next_id]
+    children = result.get("dispatched_tasks", [])
+    if not children:
+        return {"phase": "done"}
+    keys = [backend.get_key_for_task(t["task_id"]) for t in children]
+    states = [backend.decode_result(raw) for raw in backend.mget(keys) if raw]
+    finished = [s for s in states if s["status"] in backend.READY_STATES]
+    failed = sum(s["status"] != "SUCCESS" or bool((s.get("result") or {}).get("not_found"))
+                 for s in finished)
+    return {"phase": "games" if len(finished) < len(keys) else "partial" if failed else "done",
+            "finished": len(finished), "total": len(keys), "failed": failed}
+
 
 STATUS_MESSAGES = {
     "PENDING":  "Fetching summoner data...",
@@ -792,7 +930,7 @@ def _normalize_role_label(team_position: str | None, individual_position: str | 
 async def predict_tilt_endpoint(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse | TiltPredictionResponse:
     """Return cached tilt risk prediction and plain-English reasons."""
     redis = getattr(request.app.state, "redis", None)
@@ -834,7 +972,7 @@ async def predict_tilt_endpoint(
 async def get_ranked_summary(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> RankedSummaryResponse:
     redis = getattr(request.app.state, "redis", None)
     cache_key = f"ranked_summary:{puuid}"
@@ -856,8 +994,10 @@ async def get_ranked_summary(
     live_rank_message = "Live ranked data was not checked."
 
     if summoner.region:
+        # Never hold a pooled connection during Riot quota waits.
+        await session.commit()
         try:
-            async with RiotClient(
+            async with asyncio.timeout(2), RiotClient(
                 settings.riot_api_key.get_secret_value(),
                 redis_url=settings.redis_url,
             ) as riot_client:
@@ -865,6 +1005,10 @@ async def get_ranked_summary(
                     puuid=summoner.puuid,
                     region=summoner.region,
                 )
+        except TimeoutError:
+            entries = []
+            live_rank_status = "riot_error"
+            live_rank_message = "Riot is busy. Showing stored ranks where available."
         except Exception:
             logger.warning("ranked summary Riot fetch failed for puuid=%s", puuid, exc_info=True)
             entries = []
@@ -894,7 +1038,7 @@ async def get_ranked_summary(
     snapshot_result = await session.execute(
         select(RankSnapshot)
         .where(RankSnapshot.puuid == puuid)
-        .order_by(RankSnapshot.captured_at.desc())
+        .order_by(RankSnapshot.captured_at.desc(), RankSnapshot.id.desc())
     )
     snapshot_rows = snapshot_result.scalars().all()
 
@@ -917,13 +1061,13 @@ async def get_ranked_summary(
     solo_history = [
         _build_rank_history_point(snapshot)
         for snapshot in reversed(
-            [row for row in snapshot_rows if row.queue_type == "RANKED_SOLO_5x5"][:16]
+            [row for row in snapshot_rows if row.queue_type == "RANKED_SOLO_5x5"][:365]
         )
     ]
     flex_history = [
         _build_rank_history_point(snapshot)
         for snapshot in reversed(
-            [row for row in snapshot_rows if row.queue_type == "RANKED_FLEX_SR"][:16]
+            [row for row in snapshot_rows if row.queue_type == "RANKED_FLEX_SR"][:365]
         )
     ]
 
@@ -980,7 +1124,7 @@ async def get_ranked_summary(
     ]
     favorite_role = top_roles[0].role if top_roles else None
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=30)
+    cutoff = datetime.now(UTC) - timedelta(days=30)
     cutoff_ms = int(cutoff.timestamp() * 1000)
     recent_rows = await session.execute(
         select(
@@ -1004,7 +1148,7 @@ async def get_ranked_summary(
     if recent_matches:
         wins = sum(1 for row in recent_matches if row.win)
         losses = len(recent_matches) - wins
-        avg_kda = sum((row.kills + row.assists) / max(row.deaths, 1) for row in recent_matches) / len(recent_matches)
+        avg_kda = sum(row.kills + row.assists for row in recent_matches) / max(sum(row.deaths for row in recent_matches), 1)
         trend_source = recent_matches[-12:]
         running_net_wins = 0
         trend: list[RankedTrendPoint] = []
@@ -1041,11 +1185,11 @@ async def get_ranked_summary(
         tracked_recent_30d=tracked_recent_30d,
         live_rank_status=live_rank_status,
         live_rank_message=live_rank_message,
-        note="Rank data comes from Riot live league entries. The 30d section reflects tracked ranked matches in your local history.",
+        note="Ranks use Riot league entries or the last stored snapshot. The 30-day summary covers tracked ranked games.",
     )
 
     if redis is not None:
-        await cache_set(redis, cache_key, payload.model_dump(), ttl=600)
+        await cache_set(redis, cache_key, payload.model_dump(), ttl=120 if live_rank_status == "riot_error" else 600)
 
     return payload
 
@@ -1083,7 +1227,7 @@ async def get_ml_status() -> MLStatusResponse:
 @router.post("/predict/draft", response_model=DraftPredictionResponse)
 async def predict_draft_endpoint(
     payload: DraftPredictionRequest,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> DraftPredictionResponse:
     if set(payload.ally_champion_ids).intersection(payload.enemy_champion_ids):
         raise HTTPException(
@@ -1124,12 +1268,12 @@ async def predict_draft_endpoint(
     return DraftPredictionResponse(**prediction)
 
 @router.get("/tasks/{task_id}/status")
-async def get_task_status(task_id: str) -> JSONResponse:
+def get_task_status(task_id: str) -> JSONResponse:
     async_result = AsyncResult(task_id, app=celery_app)
     normalized = _normalize_task_status(async_result.status)
 
     result = None
-    if normalized in {"SUCCESS", "FAILURE"}:
+    if normalized == "SUCCESS":
         result = _serialize_task_result(async_result.result)
 
     return JSONResponse(content={
@@ -1141,69 +1285,40 @@ async def get_task_status(task_id: str) -> JSONResponse:
 
 @router.get("/summoners/{puuid}/ingestion-status")
 async def get_ingestion_status(
-    puuid: str,
-    session: AsyncSession = Depends(get_db_session),
+    puuid: str, request: Request, session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
-    """Return match count, last ingested timestamp, and pending task count."""
-    from sqlalchemy import func, select as sa_select
-    from models.db import Match, MatchParticipant
+    redis = request.app.state.redis
+    key = f"ingestion:{puuid}"
+    cached = await cache_get(redis, key)
+    if cached is not None:
+        return JSONResponse(content=cached)
+    row = (await session.execute(text("""
+        SELECT count(m."gameId") AS games, max(m."gameStartTimestamp") AS latest
+        FROM summoners s LEFT JOIN match_participants p ON p.puuid=s.puuid
+        LEFT JOIN matches m USING ("gameId") WHERE s.puuid=:player GROUP BY s.puuid
+    """), {"player": puuid})).one_or_none()
+    if not row:
+        raise HTTPException(404, "summoner not found")
+    await session.rollback()
 
-    summoner = await session.scalar(select(Summoner).where(Summoner.puuid == puuid))
-    if summoner is None:
-        raise HTTPException(status_code=404, detail="summoner not found")
-
-    # total matches ingested for this summoner
-    total_matches = await session.scalar(
-        sa_select(func.count()).select_from(MatchParticipant)
-        .where(MatchParticipant.puuid == puuid)
-    )
-
-    # most recent game start timestamp
-    last_game_start = await session.scalar(
-        sa_select(func.max(Match.gameStartTimestamp))
-        .join(MatchParticipant, Match.gameId == MatchParticipant.gameId)
-        .where(MatchParticipant.puuid == puuid)
-    )
-
-    # pending tasks — inspect active + reserved queues
-    pending_count = 0
     try:
-        inspect = celery_app.control.inspect(timeout=1.0)
-        active   = inspect.active()   or {}
-        reserved = inspect.reserved() or {}
-        all_tasks = [
-            t for worker_tasks in (*active.values(), *reserved.values())
-            for t in worker_tasks
-        ]
-        pending_count = sum(
-            1 for t in all_tasks
-            if puuid in str(t.get("args", ""))
-        )
-    except Exception:
-        pass  # inspect can fail if workers are busy — just return 0
-
-    last_ingested = None
-    if last_game_start:
-        from datetime import datetime, timezone
-        last_ingested = datetime.fromtimestamp(
-            last_game_start / 1000, tz=timezone.utc
-        ).isoformat()
-
-    return JSONResponse(content={
-        "puuid": puuid,
-        "total_matches": total_matches or 0,
-        "last_ingested": last_ingested,
-        "pending_tasks": pending_count,
-    })
+        active = await redis.zcount(OPS + "pending:" + puuid, time.time(), "+inf")
+    except RedisError:
+        active = 0
+    result = {"puuid": puuid, "total_matches": row.games, "pending_tasks": active,
+              "last_ingested": datetime.fromtimestamp(row.latest / 1000, tz=UTC).isoformat()
+              if row.latest else None}
+    await cache_set(redis, key, result, ttl=10)
+    return JSONResponse(content=result)
 
 
 @router.get("/summoners/{puuid}/matches")
 async def get_matches(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
-    limit: int = 20,
-    offset: int = 0,
+    session: AsyncSession = DB_SESSION,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
 ) -> JSONResponse:
     """Paginated match history for a summoner."""
     redis = getattr(request.app.state, "redis", None)
@@ -1223,20 +1338,19 @@ async def get_matches(
             MatchParticipant.assists,
             MatchParticipant.win,
             MatchParticipant.individualPosition,
-            MatchParticipant.challenges,
+            MatchParticipant.challenges["cs_per_min"].as_float().label("cs"),
             Match.gameDuration,
             Match.gameStartTimestamp,
         )
         .join(Match, Match.gameId == MatchParticipant.gameId)
         .where(MatchParticipant.puuid == puuid)
-        .order_by(Match.gameStartTimestamp.desc())
+        .order_by(Match.gameStartTimestamp.desc(), Match.gameId.desc())
         .limit(limit)
         .offset(offset)
     )
 
     matches = []
     for row in rows:
-        challenges = row.challenges or {}
         matches.append({
             "gameId": row.gameId,
             "championId": row.championId,
@@ -1247,7 +1361,7 @@ async def get_matches(
             "individualPosition": row.individualPosition,
             "gameDuration": row.gameDuration,
             "gameStartTimestamp": row.gameStartTimestamp,
-            "cs_per_min": round(challenges.get("cs_per_min", 0), 2),
+            "cs_per_min": round(row.cs or 0, 2),
         })
 
     if redis:
@@ -1260,7 +1374,7 @@ async def get_matches(
 async def get_champion_stats(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Aggregated per-champion stats for a summoner."""
     redis = getattr(request.app.state, "redis", None)
@@ -1286,16 +1400,12 @@ async def get_champion_stats(
         )
         .where(MatchParticipant.puuid == puuid)
         .group_by(MatchParticipant.championId)
-        .having(func.count() >= 3)
-        .order_by(func.count().desc())
+        .order_by(func.count().desc(), MatchParticipant.championId)
     )
 
     stats = []
     for row in rows:
-        avg_deaths = float(row.avg_deaths) if row.avg_deaths else 1
-        kda = round(
-            (float(row.avg_kills) + float(row.avg_assists)) / max(avg_deaths, 1), 2
-        )
+        kda = round(float(row.avg_kills + row.avg_assists) / (float(row.avg_deaths) or 1 / row.games), 2)
         stats.append({
             "championId": row.championId,
             "games": row.games,
@@ -1316,7 +1426,7 @@ async def get_champion_stats(
 async def get_stats_overview(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Overall performance summary for a summoner."""
     redis = getattr(request.app.state, "redis", None)
@@ -1327,58 +1437,23 @@ async def get_stats_overview(
         if cached is not None:
             return JSONResponse(content=cached)
 
-    # overall aggregates
-    agg = await session.execute(
-        select(
-            func.count().label("total_games"),
-            (func.avg(case((MatchParticipant.win, 1.0), else_=0.0)) * 100).label("winrate"),
-            func.avg(MatchParticipant.kills).label("avg_kills"),
-            func.avg(MatchParticipant.deaths).label("avg_deaths"),
-            func.avg(MatchParticipant.assists).label("avg_assists"),
+    row = (await session.execute(text("""
+        WITH history AS (
+            SELECT win, "championId", kills, deaths, assists, "gameStartTimestamp", "gameId",
+                   row_number() OVER (ORDER BY "gameStartTimestamp" DESC,"gameId" DESC) AS n
+            FROM match_participants JOIN matches USING ("gameId") WHERE puuid=:player
         )
-        .where(MatchParticipant.puuid == puuid)
-    )
-    agg_row = agg.one()
-
-    # most played champion
-    most_played = await session.scalar(
-        select(MatchParticipant.championId)
-        .where(MatchParticipant.puuid == puuid)
-        .group_by(MatchParticipant.championId)
-        .order_by(func.count().desc())
-        .limit(1)
-    )
-
-    # win streak — fetch recent games ordered newest first
-    recent = await session.execute(
-        select(MatchParticipant.win)
-        .join(Match, Match.gameId == MatchParticipant.gameId)
-        .where(MatchParticipant.puuid == puuid)
-        .order_by(Match.gameStartTimestamp.desc())
-        .limit(20)
-    )
-    recent_wins = [row.win for row in recent]
-    win_streak = 0
-    for w in recent_wins:
-        if w:
-            win_streak += 1
-        else:
-            break
-
-    avg_deaths = float(agg_row.avg_deaths) if agg_row.avg_deaths else 1
-    avg_kda = round(
-        (float(agg_row.avg_kills or 0) + float(agg_row.avg_assists or 0))
-        / max(avg_deaths, 1),
-        2,
-    )
-
-    result = {
-        "total_games": agg_row.total_games or 0,
-        "winrate": round(float(agg_row.winrate or 0), 1),
-        "avg_kda": avg_kda,
-        "most_played_champion_id": most_played,
-        "win_streak": win_streak,
-    }
+        SELECT count(*) AS games, avg(win::int)*100 AS rate,
+               sum(kills+assists)::float/greatest(1,sum(deaths)) AS kda,
+               mode() WITHIN GROUP (ORDER BY "championId") AS favorite,
+               coalesce(min(n) FILTER (WHERE NOT win)-1,count(*)) AS streak,
+               coalesce(min(n) FILTER (WHERE win)-1,count(*)) AS losses,
+               array_agg(win ORDER BY n) FILTER (WHERE n<=10) AS form
+        FROM history
+    """), {"player": puuid})).one()
+    result = {"total_games": row.games, "winrate": round(float(row.rate or 0), 1),
+              "avg_kda": round(row.kda or 0, 2), "most_played_champion_id": row.favorite,
+              "win_streak": row.streak, "loss_streak": row.losses, "recent": row.form or []}
 
     if redis:
         await cache_set(redis, cache_key, result, ttl=300)
@@ -1390,7 +1465,7 @@ async def get_stats_overview(
 async def get_matchups(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Return aggregated matchup stats vs enemy champions for the same position.
 
@@ -1422,10 +1497,12 @@ async def get_matchups(
         .join(
             mp_enemy,
             (mp_player.gameId == mp_enemy.gameId)
-            & (mp_player.individualPosition == mp_enemy.individualPosition)
+            & (func.coalesce(func.nullif(mp_player.teamPosition, ""), mp_player.individualPosition)
+               == func.coalesce(func.nullif(mp_enemy.teamPosition, ""), mp_enemy.individualPosition))
             & (mp_player.teamId != mp_enemy.teamId),
         )
-        .where(mp_player.puuid == puuid)
+        .where(mp_player.puuid == puuid, func.coalesce(func.nullif(mp_player.teamPosition, ""),
+               mp_player.individualPosition).in_(["TOP","JUNGLE","MIDDLE","BOTTOM","UTILITY"]))
         .group_by(mp_enemy.championId)
         .having(func.count() >= 3)
         .order_by(func.count().desc())
@@ -1451,8 +1528,8 @@ async def get_matchups(
 async def get_kda_trend(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
-    limit: int = 20,
+    session: AsyncSession = DB_SESSION,
+    limit: int = Query(20, ge=1, le=100),
 ) -> JSONResponse:
     """KDA trend for last N games in chronological order."""
     redis = getattr(request.app.state, "redis", None)
@@ -1474,7 +1551,7 @@ async def get_kda_trend(
         )
         .join(Match, Match.gameId == MatchParticipant.gameId)
         .where(MatchParticipant.puuid == puuid)
-        .order_by(Match.gameStartTimestamp.desc())
+        .order_by(Match.gameStartTimestamp.desc(), Match.gameId.desc())
         .limit(limit)
     )
 
@@ -1514,7 +1591,7 @@ async def get_kda_trend(
 async def get_performance_scatter(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """All games as scatter plot data points."""
     redis = getattr(request.app.state, "redis", None)
@@ -1566,7 +1643,7 @@ async def get_performance_scatter(
 async def get_gold_curves(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
     champion_id: int | None = None,
 ) -> JSONResponse:
     """Average gold per minute curve across all games for a summoner."""
@@ -1578,39 +1655,15 @@ async def get_gold_curves(
         if cached is not None:
             return JSONResponse(content=cached)
 
-    # build the raw SQL — ROW_NUMBER reconstructs participant_id (1-10)
-    # from insertion order, which matches Riot API participant order
-    champion_filter = ""
-    params: dict = {"puuid": puuid}
-
-    if champion_id is not None:
-        champion_filter = 'AND mp."championId" = :champion_id'
-        params["champion_id"] = champion_id
-
+    params = {"player": puuid, "champion": champion_id}
     sql = text(f"""
-        WITH ranked_participants AS (
-            SELECT
-                mp."gameId",
-                mp.puuid,
-                ROW_NUMBER() OVER (
-                    PARTITION BY mp."gameId" ORDER BY mp.id ASC
-                ) AS participant_id
-            FROM match_participants mp
-            JOIN matches m ON m."gameId" = mp."gameId"
-            WHERE mp.puuid = :puuid
-              AND m."gameDuration" >= 300
-              {champion_filter}
-        )
-        SELECT
-            tf.minute,
-            ROUND(AVG(tf.total_gold)::numeric, 0) AS avg_gold
-        FROM match_timeline_frames tf
-        JOIN ranked_participants rp
-            ON tf.match_id = rp."gameId"
-            AND tf.participant_id = rp.participant_id
-        WHERE tf.minute <= 35
-        GROUP BY tf.minute
-        ORDER BY tf.minute ASC
+        WITH games AS (
+            SELECT m."gameId" FROM matches m JOIN match_participants p USING ("gameId")
+            WHERE p.puuid=:player AND m."gameDuration">=300
+              AND (CAST(:champion AS integer) IS NULL OR p."championId"=:champion)
+        ), roster AS ({analytics.ROSTER}), frames AS ({analytics.FRAMES})
+        SELECT minute, round(avg(total_gold)) AS avg_gold FROM frames
+        WHERE puuid=:player AND minute<=35 GROUP BY minute ORDER BY minute
     """)
 
     rows = await session.execute(sql, params)
@@ -1629,7 +1682,7 @@ async def get_gold_curves(
 async def get_vision_impact(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Win rate by vision score quartile."""
     redis = getattr(request.app.state, "redis", None)
@@ -1645,7 +1698,7 @@ async def get_vision_impact(
             SELECT
                 win,
                 "visionScore",
-                NTILE(4) OVER (ORDER BY "visionScore") AS quartile
+                NTILE(4) OVER (ORDER BY "visionScore", "gameId") AS quartile
             FROM match_participants
             WHERE puuid = :puuid
         )
@@ -1682,7 +1735,7 @@ async def get_vision_impact(
 async def get_damage_efficiency(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Per-game damage share vs gold share for efficiency analysis."""
     redis = getattr(request.app.state, "redis", None)
@@ -1700,6 +1753,7 @@ async def get_damage_efficiency(
                     "teamId",
                     SUM("goldEarned") AS total_team_gold
                 FROM match_participants
+                WHERE "gameId" IN (SELECT "gameId" FROM match_participants WHERE puuid=:puuid)
                 GROUP BY "gameId", "teamId"
             ),
             player_games AS (
@@ -1800,7 +1854,7 @@ def _normalize_value(value: float, min_val: float, max_val: float) -> float:
 async def get_playstyle(
     puuid: str,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Return 6 normalized playstyle scores (0-100) representing player fingerprint.
     
@@ -1880,41 +1934,20 @@ async def get_playstyle(
     else:
         stddev = 0
 
-    # Fetch team kills per game for kill participation calculation
-    game_ids = [g.gameId for g in games]
-    team_stats = {}
-    if game_ids:
-        team_rows = await session.execute(
-            select(
-                MatchParticipant.gameId,
-                MatchParticipant.teamId,
-                func.sum(MatchParticipant.kills).label("team_kills"),
-            )
-            .where(MatchParticipant.gameId.in_(game_ids))
-            .group_by(MatchParticipant.gameId, MatchParticipant.teamId)
-        )
-        for row in team_rows:
-            team_stats[(row.gameId, row.teamId)] = float(row.team_kills or 1)
-
-    # Calculate average kill participation
-    kill_participations = []
+    # Objective participation is based on personal takedowns.
+    objectives = []
     for g in games:
-        team_kills = team_stats.get((g.gameId, g.teamId), 1.0)
-        player_contrib = g.kills + g.assists
-        participation = (player_contrib / max(team_kills, 1)) * 100
-        kill_participations.append(participation)
-
-    avg_kill_participation = (
-        sum(kill_participations) / len(kill_participations)
-        if kill_participations
-        else 0
-    )
+        c = g.challenges or {}
+        objectives.append(sum(float(c.get(k) or 0) for k in (
+            "dragonTakedowns", "baronTakedowns", "riftHeraldTakedowns", "turretTakedowns"
+        )))
+    avg_objectives = sum(objectives) / len(games)
 
     # Normalize all scores to 0-100
     aggression = _normalize_value(avg_kills, 0, 15)
     farming = _normalize_value(avg_cs_per_min, 3, 10)
     vision = _normalize_value(avg_vision, 0, 60)
-    objective_control = _normalize_value(avg_kill_participation, 0, 100)
+    objective_control = _normalize_value(avg_objectives, 0, 8)
     teamfight = _normalize_value(avg_assists, 0, 20)
 
     # Consistency: lower stddev = higher consistency
@@ -1939,7 +1972,7 @@ async def get_playstyle(
 async def get_match_detail(
     game_id: int,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Return full match detail with all 10 participants grouped by team.
     
@@ -1971,13 +2004,15 @@ async def get_match_detail(
             MatchParticipant.goldEarned,
             MatchParticipant.totalDamageDealtToChampions,
             MatchParticipant.visionScore,
+            Summoner.game_name, Summoner.tag_line, Summoner.region,
             MatchParticipant.individualPosition,
             MatchParticipant.teamId,
             MatchParticipant.win,
             MatchParticipant.challenges,
         )
+        .outerjoin(Summoner, Summoner.puuid == MatchParticipant.puuid)
         .where(MatchParticipant.gameId == game_id)
-        .order_by(MatchParticipant.teamId)
+        .order_by(MatchParticipant.teamId, MatchParticipant.id)
     )
 
     all_participants = list(participants_rows)
@@ -2066,6 +2101,7 @@ async def get_match_detail(
 
         participant_data = {
             "puuid": p.puuid,
+            "identity": {"game_name": p.game_name, "tag_line": p.tag_line, "region": p.region} if p.region else None,
             "championId": p.championId,
             "kills": p.kills,
             "deaths": p.deaths,
@@ -2090,7 +2126,8 @@ async def get_match_detail(
         "red_team": red_team,
         "match": {
             "duration": match.gameDuration,
-            "patch": getattr(match, "patch", None),
+            "patch": ".".join(match.gameVersion.split(".")[:2]),
+            "riot_match_id": match.riot_match_id,
             "game_start_timestamp": match.gameStartTimestamp,
             "winning_team": next((p.teamId for p in all_participants if p.win), None),
         },
@@ -2110,7 +2147,7 @@ async def get_match_detail(
 async def get_match_gold_diff(
     game_id: int,
     request: Request,
-    session: AsyncSession = Depends(get_db_session),
+    session: AsyncSession = DB_SESSION,
 ) -> JSONResponse:
     """Return gold difference between teams at each minute.
     
@@ -2124,51 +2161,7 @@ async def get_match_gold_diff(
         if cached is not None:
             return JSONResponse(content=cached)
 
-    # Verify match exists
-    match = await session.scalar(select(Match).where(Match.gameId == game_id))
-    if match is None:
-        raise HTTPException(status_code=404, detail="match not found")
-
-    # Get participant IDs so we can map frames to teams
-    participants = await session.execute(
-        select(
-            MatchParticipant.id,
-            MatchParticipant.teamId,
-        )
-        .where(MatchParticipant.gameId == game_id)
-    )
-    
-    team_map = {}  # participant_id -> teamId
-    for p in participants:
-        team_map[p.id] = p.teamId
-
-    # Fetch timeline frames (we need participant_id → teamId mapping)
-    sql = text("""
-        SELECT
-            tf.minute,
-            SUM(CASE WHEN mp."teamId" = 100 THEN tf.total_gold ELSE 0 END) AS blue_gold,
-            SUM(CASE WHEN mp."teamId" = 200 THEN tf.total_gold ELSE 0 END) AS red_gold
-        FROM match_timeline_frames tf
-        JOIN match_participants mp ON mp.id = tf.participant_id
-        WHERE tf.match_id = :game_id
-        GROUP BY tf.minute
-        ORDER BY tf.minute ASC
-    """)
-
-    rows = await session.execute(sql, {"game_id": game_id})
-    result = []
-    for row in rows:
-        blue_g = float(row.blue_gold or 0)
-        red_g = float(row.red_gold or 0)
-        gold_diff = blue_g - red_g
-        result.append({
-            "minute": int(row.minute),
-            "blue_gold": blue_g,
-            "red_gold": red_g,
-            "gold_diff": gold_diff,
-        })
-
-    if redis:
-        await cache_set(redis, cache_key, result, ttl=300)
-
+    data = await analytics.timeline(session, game_id, redis)
+    result = analytics.gold_diff(data)
+    await cache_set(redis, cache_key, result, ttl=3600)
     return JSONResponse(content=result)

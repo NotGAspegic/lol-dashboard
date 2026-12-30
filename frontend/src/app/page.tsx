@@ -1,34 +1,44 @@
 "use client";
 
 import type { MouseEvent } from "react";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { useDebounce } from "use-debounce";
 import Image from "next/image";
 import axios from "axios";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDown, BarChart3, BrainCircuit, Star, Swords } from "lucide-react";
-import FavoriteSummonerCard from "@/components/ui/FavoriteSummonerCard";
+import { Search, Star, ChevronDown, LoaderCircle, Pause, Play } from "lucide-react";
+import Leaderboard from "@/components/ui/Leaderboard";
 import RegionSelect from "@/components/ui/RegionSelect";
 import { getApiErrorMessage, getSummonerSuggestions, searchSummoner, getTaskStatus } from "@/lib/api";
 import { buildSummonerProfilePath } from "@/lib/summonerRoute";
 import {
   FavoriteSummonerIdentity,
-  readFavoriteSummonersSnapshot,
-  subscribeToFavoriteSummonersStore,
+  useFavorites,
   toggleFavoriteSummoner,
 } from "@/lib/favoriteSummoners";
+
+const reducedMotion = "(prefers-reduced-motion: reduce)";
+function subscribeToMotion(callback: () => void) {
+  const media = window.matchMedia(reducedMotion);
+  media.addEventListener("change", callback);
+  return () => media.removeEventListener("change", callback);
+}
 
 export default function Home() {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [region, setRegion] = useState("euw1");
   const [loading, setLoading] = useState(false);
+  const prefersStill = useSyncExternalStore(subscribeToMotion,
+    () => window.matchMedia(reducedMotion).matches, () => false);
+  const [pauseOverride, setPauseOverride] = useState<boolean | null>(null);
+  const paused = pauseOverride ?? prefersStill;
   const [message, setMessage] = useState("");
   const [hasFocus, setHasFocus] = useState(false);
   const [debouncedQuery] = useDebounce(query, 250);
 
-  const parts = debouncedQuery.split("#");
+  const parts = query.split("#");
   const isValid = parts.length === 2 && parts[0].trim() !== "" && parts[1].trim() !== "";
   const suggestionsQuery = useQuery({
     queryKey: ["summoner-suggestions", debouncedQuery, region],
@@ -38,6 +48,7 @@ export default function Home() {
     refetchOnWindowFocus: false,
   });
   const showSuggestions =
+    debouncedQuery === query &&
     hasFocus &&
     debouncedQuery.trim().length >= 2 &&
     !loading &&
@@ -46,44 +57,42 @@ export default function Home() {
       suggestionsQuery.isFetching ||
       (suggestionsQuery.data?.length ?? 0) > 0
     );
-  const favoriteSnapshot = useSyncExternalStore(
-    subscribeToFavoriteSummonersStore,
-    readFavoriteSummonersSnapshot,
-    () => "[]"
-  );
-  const favorites = useMemo<FavoriteSummonerIdentity[]>(() => {
-    try {
-      return JSON.parse(favoriteSnapshot) as FavoriteSummonerIdentity[];
-    } catch {
-      return [];
+  const favorites = useFavorites();
+  const favoriteIds = new Set(favorites.map(f => f.puuid));
+  const input = useRef<HTMLInputElement>(null);
+  const polling = useRef<ReturnType<typeof setInterval> | null>(null);
+  useEffect(() => {
+    function focusSearch(e: KeyboardEvent) {
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey &&
+          !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+        e.preventDefault();
+        input.current?.focus();
+      }
     }
-  }, [favoriteSnapshot]);
-  const favoriteIds = useMemo(
-    () => new Set(favorites.map((favorite) => favorite.puuid)),
-    [favorites]
-  );
-  const featureHighlights = [
-    {
-      title: "Deep Match Analysis",
-      description: "Break down carry pressure, role output, and match context beyond raw KDA.",
-      icon: Swords,
-    },
-    {
-      title: "Tilt Detection",
-      description: "Spot streak risk and recent form swings with the ML-backed mindset readout.",
-      icon: BrainCircuit,
-    },
-    {
-      title: "Gold Curve Visualization",
-      description: "See how games actually developed with timeline-aware economy and swing views.",
-      icon: BarChart3,
-    },
-  ];
+    window.addEventListener("keydown", focusSearch);
+    return () => {
+      window.removeEventListener("keydown", focusSearch);
+      if (polling.current) clearInterval(polling.current);
+    };
+  }, []);
 
   const handleSearch = async () => {
-    if (!isValid || loading) return;
+    if (loading) return;
+    if (!isValid) {
+      setMessage("Enter a Riot ID including the tag, e.g. NattyNatt#Lion.");
+      input.current?.focus();
+      return;
+    }
+    setHasFocus(false);
 
     const [gameName, tagLine] = parts;
+    const existing = suggestionsQuery.data?.find(player =>
+      (player.game_name + "#" + player.tag_line).toLowerCase() ===
+      (gameName.trim() + "#" + tagLine.trim()).toLowerCase());
+    if (existing) {
+      handleSuggestionClick(existing);
+      return;
+    }
     setLoading(true);
     setMessage("Searching...");
 
@@ -127,6 +136,7 @@ export default function Home() {
           setLoading(false);
         }
       }, 2000);
+      polling.current = interval;
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 404) {
         router.push(
@@ -168,121 +178,40 @@ export default function Home() {
   };
 
   return (
-    <div className="min-h-[80vh] px-4">
-      <section
-        className="relative overflow-hidden rounded-[2rem] border border-primary/15 px-6 py-10 shadow-[0_30px_100px_rgba(0,0,0,0.22)] sm:px-10 sm:py-14"
-        style={{ background: "var(--hero-bg)" }}
-      >
-        <div
-          className="absolute inset-y-0 right-0 w-1/2 pointer-events-none"
-          style={{ background: "var(--hero-accent)" }}
-        />
-        <div className="relative grid gap-10 lg:grid-cols-[1.1fr_0.9fr] lg:items-center">
-          <div className="max-w-2xl">
-            <div className="inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/8 px-3 py-1 text-[11px] font-mono uppercase tracking-[0.22em] text-primary/80">
-              Production Live
-            </div>
-            <div className="mt-5 flex items-center gap-4">
-              <Image
-                src="/favicon/favicon.svg"
-                alt="Farsight"
-                width={84}
-                height={84}
-                loading="eager"
-                className="shrink-0"
-                priority
-              />
-              <div>
-                <h1 className="text-4xl font-bold tracking-tight text-white sm:text-5xl">
-                  Farsight
-                </h1>
-                <p className="mt-2 max-w-xl text-sm leading-6 text-dim sm:text-base">
-                  Advanced League of Legends analytics for players who want more than match history.
-                </p>
-              </div>
-            </div>
-            <div className="mt-6 max-w-2xl text-base leading-7 text-[#B7C6DB]">
-              Explore ranked identity, deep match analysis, gold curves, vision impact, and
-              ML-backed tilt detection from one live dashboard.
-            </div>
-            <div className="mt-8 flex flex-wrap items-center gap-3">
-              <a
-                href="#summoner-search"
-                className="inline-flex items-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-primary-dim"
-              >
-                Try it now
-                <ArrowDown className="h-4 w-4" />
-              </a>
-              <a
-                href="/draft"
-                className="inline-flex items-center gap-2 rounded-xl border border-primary/20 bg-surface2/60 px-5 py-3 text-sm font-semibold text-white transition-colors hover:border-primary/35"
-              >
-                Open Draft Analyzer
-              </a>
+    <>
+      <section className="hero" id="summoner-search" data-paused={paused}
+        data-motion-opt-in={pauseOverride === false || undefined}>
+        <div className="hero-art" aria-hidden="true">
+          <div className="hero-viewport">
+            <div className="hero-scene">
+              <Image src="/rift.webp" alt="" fill preload unoptimized />
+              <div className="rift-sun"/>
+              <div className="rift-eye"/>
+              <div className="rift-meteor"/>
             </div>
           </div>
-
-          <div className="grid gap-3">
-            {featureHighlights.map((feature) => {
-              const Icon = feature.icon;
-              return (
-                <div
-                  key={feature.title}
-                  className="rounded-2xl border border-primary/15 bg-surface/75 p-4 shadow-[0_12px_30px_rgba(0,0,0,0.18)]"
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="rounded-xl border border-primary/20 bg-primary/10 p-3 text-primary">
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <div>
-                      <h2 className="text-base font-semibold text-white">
-                        {feature.title}
-                      </h2>
-                      <p className="mt-1 text-sm leading-6 text-dim">
-                        {feature.description}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          <div className="motes">{Array.from({ length: 20 }, (_,i) =>
+            <i key={i} style={{left: (i * 17 % 66 + 32) + "%", bottom: (i * 19 % 63) + "%", animationDelay: -i*1.3+"s"}} />)}</div>
         </div>
-      </section>
-
-      <section
-        id="summoner-search"
-        className="mx-auto mt-10 flex w-full max-w-xl scroll-mt-24 flex-col gap-3"
-      >
-        <div className="text-center">
-          <div className="text-xs font-mono uppercase tracking-[0.24em] text-primary/65">
-            Search Summoner
-          </div>
-          <p className="mt-2 text-sm text-dim">
-            Enter a Riot ID and jump straight into the full profile.
-          </p>
-        </div>
-
-        <div className="flex gap-2">
-          <div className="relative flex-1">
-            <input
-              className="w-full bg-surface2 border border-primary/20 rounded-lg px-4 py-3 text-white placeholder:text-dim focus:outline-none focus:border-primary/50 transition-colors text-sm"
-              placeholder="Name#TAG"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onFocus={() => setHasFocus(true)}
-              onBlur={() => {
-                window.setTimeout(() => {
-                  setHasFocus(false);
-                }, 120);
-              }}
-              onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-              disabled={loading}
-              autoFocus
-            />
-            {showSuggestions ? (
-              <div className="absolute left-0 right-0 top-[calc(100%+0.5rem)] z-20 overflow-hidden rounded-lg border border-primary/20 bg-surface shadow-2xl">
-                {suggestionsQuery.isLoading || suggestionsQuery.isFetching ? (
+        <div className="hero-content">
+          <div className="eyebrow">League of Legends</div>
+          <h1>See beyond<br/>the <em>scoreboard.</em></h1>
+          <p>Explore player stats, match timelines, and ranked trends.</p>
+          <form className="summoner-search" role="search" aria-busy={loading}
+            onSubmit={e=>{ e.preventDefault(); void handleSearch(); }}
+            onBlur={e=>{if (!e.currentTarget.contains(e.relatedTarget)) setHasFocus(false);}}
+            onKeyDown={e=>{if(e.key==="Escape") setHasFocus(false);}}>
+            <div className="region-box"><RegionSelect value={region} onChange={setRegion}/><ChevronDown size={16}/></div>
+            <input ref={input} value={query} aria-label="Riot ID" autoComplete="off"
+              placeholder="Game name #TAG" disabled={loading}
+              onFocus={()=>setHasFocus(true)}
+              onChange={e=>{setQuery(e.target.value); setHasFocus(true); setMessage("");}}/>
+            {!query && <kbd>/</kbd>}
+            <button type="submit" className="search-go" disabled={loading} aria-label="Search">
+              {loading ? <LoaderCircle className="animate-spin" size={19}/> : <Search size={19}/>}<span>Search</span>
+            </button>
+            {showSuggestions && <div className="suggestions">
+              {suggestionsQuery.isLoading || suggestionsQuery.isFetching ? (
                   <div className="px-4 py-3 text-sm text-dim">Searching tracked summoners...</div>
                 ) : (
                   suggestionsQuery.data?.map((suggestion) => (
@@ -292,7 +221,7 @@ export default function Home() {
                     >
                       <button
                         type="button"
-                        onMouseDown={(event) => {
+                        onClick={(event) => {
                           event.preventDefault();
                           handleSuggestionClick(suggestion);
                         }}
@@ -313,7 +242,7 @@ export default function Home() {
                           type="button"
                           aria-label={favoriteIds.has(suggestion.puuid) ? "Remove favorite" : "Add favorite"}
                           aria-pressed={favoriteIds.has(suggestion.puuid)}
-                          onMouseDown={(event) => {
+                          onClick={(event) => {
                             handleFavoriteToggle(event, {
                               puuid: suggestion.puuid,
                               region: suggestion.region ?? region,
@@ -335,59 +264,17 @@ export default function Home() {
                     </div>
                   ))
                 )}
-              </div>
-            ) : null}
-          </div>
-          <RegionSelect value={region} onChange={setRegion} />
-          <button
-            className="bg-primary hover:bg-primary-dim text-white font-semibold px-5 py-3 rounded-lg disabled:opacity-40 transition-colors text-sm"
-            onClick={handleSearch}
-            disabled={!isValid || loading}
-          >
-            {loading ? "..." : "Search"}
-          </button>
-        </div>
 
-        <div className="h-5 flex items-center justify-center">
-          {message ? (
-            <div className="flex items-center gap-2">
-              {loading && (
-                <span className="inline-block w-3 h-3 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-              )}
-              <p className="text-primary text-xs">{message}</p>
-            </div>
-          ) : (
-            <p className="text-dim text-xs">
-              Enter your Riot ID in{" "}
-              <span className="text-white font-mono">Name#TAG</span> format
-            </p>
-          )}
+            </div>}
+          </form>
+          <div role="status" className="search-message">{message}</div>
         </div>
-
-        {favorites.length > 0 ? (
-          <div className="rounded-2xl border border-primary/15 bg-surface/70 p-3">
-            <div className="mb-3 flex items-center justify-between">
-              <div className="text-xs font-mono uppercase tracking-[0.24em] text-dim">
-                Pinned Summoners
-              </div>
-              <div className="text-xs text-primary/60">
-                Quick launch from home
-              </div>
-            </div>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {favorites.map((favorite) => (
-                <FavoriteSummonerCard
-                  key={favorite.puuid}
-                  favorite={favorite}
-                  onRemove={() =>
-                    toggleFavoriteSummoner(favorite)
-                  }
-                />
-              ))}
-            </div>
-          </div>
-        ) : null}
+        <button type="button" className="motion-toggle" onClick={() => setPauseOverride(!paused)}
+          aria-label={paused ? "Play background animation" : "Pause background animation"}>
+          {paused ? <Play size={14} fill="currentColor"/> : <Pause size={14} fill="currentColor"/>}
+        </button>
       </section>
-    </div>
+      <Leaderboard />
+    </>
   );
 }

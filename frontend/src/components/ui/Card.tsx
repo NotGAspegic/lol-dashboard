@@ -13,8 +13,8 @@ export default function Card({ children, className, style }: CardProps) {
     <div
       style={style}
       className={cn(
-        "bg-surface border rounded-lg p-4",
-        "border-primary/15",
+        "bg-surface border rounded-2xl p-5",
+        "border-border",
         className
       )}
     >

@@ -6,7 +6,6 @@ import pandas as pd
 
 from ml.features.draft_features import ROLE_ORDER, build_draft_row, compute_draft_features
 
-
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 MATCH_PARTICIPANTS_PATH = DATA_DIR / "match_participants.csv"

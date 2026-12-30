@@ -5,10 +5,9 @@ from typing import Any
 
 import pandas as pd
 import shap
+from metrics import record_ml_prediction
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from metrics import record_ml_prediction
 
 try:
     from ..features.shap_reasons import top_reasons
@@ -16,10 +15,11 @@ try:
     from ..model_registry import load_model_registry
     from ..models.db import Match, MatchParticipant
 except ImportError:
+    from models.db import Match, MatchParticipant
+
     from ml.features.shap_reasons import top_reasons
     from ml.features.tilt_features import compute_tilt_features
     from ml.model_registry import load_model_registry
-    from models.db import Match, MatchParticipant
 
 
 LOOKBACK_GAMES = 15

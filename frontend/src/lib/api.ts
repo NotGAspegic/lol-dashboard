@@ -1,6 +1,6 @@
 import axios from "axios";
 
-const rawApiUrl = process.env.NEXT_PUBLIC_API_URL ?? "";
+const rawApiUrl = process.env.FARSIGHT_API_ORIGIN || process.env.NEXT_PUBLIC_API_URL || "";
 const trimmedApiUrl = rawApiUrl.replace(/\/+$/, "");
 const isLocalhostApiUrl = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(trimmedApiUrl);
 const isBrowser = typeof window !== "undefined";
@@ -16,16 +16,16 @@ if (isBrowser) {
     apiBaseUrl = "/api/v1";
   }
 } else {
-  if (hasExplicitBackendUrl) {
+  if (isLocalhostApiUrl) {
+    apiBaseUrl = trimmedApiUrl + "/api/v1";
+  } else if (hasExplicitBackendUrl) {
     apiBaseUrl = trimmedApiUrl.endsWith("/api/v1")
       ? trimmedApiUrl
       : `${trimmedApiUrl}/api/v1`;
   } else if (process.env.VERCEL_URL) {
     apiBaseUrl = `https://${process.env.VERCEL_URL}/api/v1`;
-  } else if (process.env.NODE_ENV === "production") {
-    apiBaseUrl = "https://farsight-gg.vercel.app/api/v1";
   } else if (process.env.NODE_ENV === "development") {
-    apiBaseUrl = "http://localhost:3000/api/v1";
+    apiBaseUrl = "http://127.0.0.1:8000/api/v1";
   } else {
     apiBaseUrl = "/api/v1";
   }
@@ -63,6 +63,7 @@ export function getApiErrorMessage(error: unknown, fallback = "Request failed.")
 }
 
 export interface Summoner {
+  preview?: boolean;
   puuid: string;
   id: string | null;
   profileIconId: number;
@@ -299,6 +300,8 @@ export interface StatsOverview {
   avg_kda: number;
   most_played_champion_id: number | null;
   win_streak: number;
+  loss_streak?: number;
+  recent?: boolean[];
 }
 
 export interface TiltPrediction {
@@ -467,6 +470,7 @@ export async function getPlaystyle(puuid: string): Promise<PlaystyleScores> {
 }
 
 export interface MatchParticipant {
+  identity: Pick<Summoner,"game_name"|"tag_line"|"region"> | null;
   puuid: string;
   championId: number;
   kills: number;
@@ -498,6 +502,7 @@ export interface MatchDetail {
   match: {
     duration: number;
     patch: string | null;
+    riot_match_id: string | null;
     game_start_timestamp: number;
     winning_team: number | null;
   };
@@ -525,3 +530,23 @@ export async function getMatchGoldDiff(gameId: number): Promise<GoldDiffPoint[]>
 }
 
 export default api;
+
+export interface Leader {
+  position: number;
+  puuid: string;
+  game_name: string;
+  tag_line: string;
+  region: string;
+  profileIconId: number;
+  tier: string;
+  rank: string | null;
+  league_points: number;
+  wins: number;
+  losses: number;
+  recent: boolean[];
+}
+
+export async function getLeaderboard(region: string) {
+  const res = await api.get<Leader[]>("/leaderboard", { params: { region: region || undefined } });
+  return res.data;
+}

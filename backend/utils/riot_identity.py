@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-
 PRETTY_REGION_TO_PLATFORM = {
     "br": "br1",
     "eune": "eun1",

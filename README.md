@@ -1,218 +1,111 @@
-# Farsight Analytics
+<div align="center">
+  <img src="frontend/public/favicon/favicon.svg" alt="" width="68">
+  <h1>Farsight</h1>
+  <p>League of Legends analytics for players who want to know where a match turned.</p>
+  <p><a href="#run-it-locally">Quick start</a> · <a href="#everyday-commands">Commands</a> · <a href="backend/API_AUDIT.md">API guide</a></p>
+</div>
 
-Deep League of Legends player analytics with timeline-aware match breakdowns, ranked profile intelligence, and ML-powered draft and tilt signals.
+![Farsight homepage with the Riot ID search and region selector](docs/images/home.jpg)
 
-[Live App](https://farsight-gg.vercel.app) · [Swagger API](http://farsight.westeurope.cloudapp.azure.com/docs) · [Architecture Blueprint](blueprints/lol_dashboard_blueprint.html)
+Search a Riot ID to see recent form, rank history, champion mastery and live matchups. Open a match to follow the gold lead minute by minute. Farsight Coach uses recent ranked games to suggest what to practice next.
 
-## Hero
+| Tracked players | Saved matches | Champions played | Regions |
+| ---: | ---: | ---: | ---: |
+| 1,393 | 11,025 | 173 | 15 |
 
-<img src="frontend/public/favicon/favicon.svg" alt="Farsight dashboard hero" width="160" height="160" />
+Snapshot from December 30, 2026. These totals describe the tracked database. A fresh installation starts empty.
 
-The dashboard is built to answer questions that surface-level stat sites usually skip: how a game opened up, where tempo broke, how a player converts gold into pressure, and whether recent patterns suggest confidence or tilt.
+| Match review | Champion analytics |
+| --- | --- |
+| [![Match timeline and lane matchup](docs/images/match.jpg)](docs/images/match.jpg) | [![Champion rankings and filters](docs/images/champions.jpg)](docs/images/champions.jpg) |
+| Find gold swings and compare lane opponents. | Filter by role, rank, region and patch. Explore counters, builds and runes. |
 
-Additional UI snapshot:
+## Run it locally
 
-![Farsight graph view](frontend/public/graph.png)
+Use Linux or WSL with systemd enabled. Install Git, Python 3.11+, Redis, Node.js 20.9+, npm and curl. Have a PostgreSQL connection string and a [Riot API key](https://developer.riotgames.com/) ready.
 
-![Farsight graph view](frontend/public/tiltfarsight.png)
-
-## Features
-
-- `🔎 Summoner Search` Search by Riot ID and onboard new profiles into the tracked dataset.
-- `🧭 Ranked Profile Intelligence` See rank, LP history, top roles, recent tracked form, and queue-specific reads.
-- `📈 Match Storytelling` Reconstruct how a game swung using gold diff, objective control, and per-player carry pressure.
-- `🧪 Advanced Performance Views` Explore champion stats, matchup tables, KDA trend lines, damage efficiency, and vision impact.
-- `🧠 Tilt Detection` Run a model over recent match history to flag elevated tilt risk and attach plain-English reasons.
-- `⚔️ Draft Probability` Estimate blue-side win probability from composition structure plus player champion history.
-- `⏱ Timeline Analytics` Query minute-level match frame data from TimescaleDB hypertables for gold and XP curve analysis.
-- `🔁 Background Ingestion` Use Celery workers, Redis queues, and Riot-safe rate limiting to keep tracked profiles fresh.
-
-## Tech Stack
-
-```mermaid
-flowchart LR
-    A[Next.js 16 App Router<br/>TypeScript + Tailwind] --> B[FastAPI API]
-    B --> C[(PostgreSQL)]
-    B --> D[(Redis)]
-    B --> E[(TimescaleDB Hypertables)]
-    F[Celery Workers + Beat] --> D
-    F --> C
-    F --> E
-    F --> G[Riot API]
-    B --> H[scikit-learn + XGBoost]
-    B --> I[Prometheus /metrics]
-```
-
-## Architecture
-
-Farsight is organized around three flows:
-
-1. `Read path`
-Profiles, match pages, and charts are served by FastAPI with Redis caching to keep common lookups responsive.
-
-2. `Ingestion path`
-Celery workers fetch Riot data asynchronously, respect rate limits, and persist profile, match, and timeline data into PostgreSQL and TimescaleDB.
-
-3. `Prediction path`
-Pretrained scikit-learn and XGBoost artifacts are loaded inside the API service to produce draft and tilt inference on demand.
-
-Blueprint:
-- [System architecture blueprint](blueprints/lol_dashboard_blueprint.html)
-
-Infrastructure highlights:
-- Next.js frontend deployed on Vercel
-- FastAPI backend hosted on Azure (currently on an Azure VM)
-- PostgreSQL + TimescaleDB for relational and time-series workloads
-- Redis for queues, caching, and rate limiting
-- Celery for ingestion fanout and scheduled refreshes
-
-## Local Development
-
-### Prerequisites
-
-- Docker and Docker Compose
-- Python `3.11+`
-- Node.js `20+`
-- A Riot API key
-
-### 1. Configure environment
-
-Create backend env:
+**1. Install the project once**
 
 ```bash
-cp backend/.env.example backend/.env
+git clone https://github.com/NotGAspegic/lol-dashboard.git
+cd lol-dashboard
+python3 -m venv backend/.venv
+backend/.venv/bin/python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+(cd frontend && npm ci)
+cp -n backend/.env.example backend/.env
 ```
 
-Set at least:
+**2. Edit `backend/.env`**
 
-```env
-RIOT_API_KEY=RGAPI-your-key
-DATABASE_URL=postgresql+asyncpg://loluser:<password>@localhost:5432/loldb
-REDIS_URL=redis://redis:6379/0
+Use your own PostgreSQL URL and Riot key. Keep this file private.
+
+```dotenv
+DATABASE_URL=postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require
+RIOT_API_KEY=YOUR_RIOT_KEY
+REDIS_URL=redis://127.0.0.1:6379/0
 FRONTEND_ORIGIN=http://localhost:3000
 ```
 
-Create infrastructure env:
-
-```env
-# infra/.env
-POSTGRES_DB=loldb
-POSTGRES_USER=loluser
-POSTGRES_PASSWORD=<password>
-```
-
-### 2. Start local services
+**3. Set up the database and start Farsight**
 
 ```bash
-cd infra
-docker compose up -d
+(cd backend && .venv/bin/alembic upgrade head)
+./scripts/local-backend.sh start
+(cd frontend && npm run dev)
 ```
 
-This boots:
-- `lol_postgres`
-- `lol_redis`
-- `lol_api`
-- `lol_worker`
-- `lol_priority_worker`
-- `lol_beat`
-- `lol_flower`
-- `lol_adminer`
+Open [localhost:3000](http://localhost:3000), choose a region and search for `Name#Tag`. The first import can take a moment. Press Ctrl+C to stop the frontend. The backend runs separately.
 
-### 3. Install app dependencies
+## Everyday commands
 
-Backend:
+Run these from the project root.
+
+| Task | Command |
+| --- | --- |
+| Start the backend and scheduled updates | `./scripts/local-backend.sh start` |
+| Start the frontend | `(cd frontend && npm run dev)` |
+| Restart after changing the Riot key | `./scripts/local-backend.sh restart` |
+| Check services | `./scripts/local-backend.sh status` |
+| Stop the backend and collector | `./scripts/local-backend.sh stop` |
+| Check API health | `curl http://localhost:8000/health` |
+
+If WSL finds the Windows copy of npm, use `(cd frontend && node node_modules/next/dist/bin/next dev)` to start an already installed frontend. For a fresh install use Node.js and npm installed inside Linux.
+
+### Private operations dashboard
+
+Open [localhost:3000/admin](http://localhost:3000/admin) to check database size, import activity, worker queues and Riot usage. Run `./scripts/admin-token.sh show` in a private terminal to get your local token. Use `./scripts/admin-token.sh rotate` to replace it.
+
+### Collect more players
+
+The backend refreshes tracked players automatically. By default, up to four players are scheduled per minute once their last refresh is six hours old. Start discovery separately to add new players.
 
 ```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+./scripts/collector.sh start        # NA, EUW and KR by default
+./scripts/collector.sh status
+./scripts/collector.sh pause
+./scripts/collector.sh resume
+./scripts/collector.sh stop
 ```
 
-Frontend:
+The default 900 MB cutoff pauses new match imports and preserves saved profiles and games. Interactive requests get priority within the shared Riot limits of 20 requests per second and 100 per two minutes. See the [collector guide](backend/README.md#background-ranked-collection-in-kali-wsl) for settings.
+
+<details>
+<summary><strong>Testing and deployment</strong></summary>
 
 ```bash
-cd frontend
-npm ci
+backend/.venv/bin/ruff check .
+(cd backend && .venv/bin/python -m pytest -q tests/)
+(cd frontend && npm test && npm run build)
 ```
 
-### 4. Run database setup
+Database integration tests require a separate, migrated PostgreSQL database in `TEST_POSTGRES_URL`. See the [API guide](backend/API_AUDIT.md) and [browser test instructions](frontend/README.md).
 
-```bash
-cd backend
-alembic upgrade head
-```
+The frontend uses Next.js and React. The backend runs FastAPI, PostgreSQL, Redis and Celery. For Vercel, set `FARSIGHT_API_ORIGIN` to the trusted HTTPS backend origin before building. Use the origin without `/api/v1`. Set `ENVIRONMENT=production` and `FRONTEND_ORIGIN` on the API server. To enable private reports, set a random `FARSIGHT_ADMIN_TOKEN` of at least 32 ASCII characters on the API server only.
 
-### 5. Seed initial data
+The backend needs a running host. See [backend setup](backend/README.md) for Docker and worker details.
 
-Ingest one summoner:
+</details>
 
-```bash
-cd backend
-python ingest.py --summoner "NAME#TAG" --region euw1 --count 50 --queue 420
-```
+---
 
-### 6. Run the frontend
-
-```bash
-cd frontend
-npm run dev
-```
-
-Useful local URLs:
-- Frontend: `http://localhost:3000`
-- API docs: `http://localhost:8000/docs`
-- Health: `http://localhost:8000/api/v1/health`
-- Flower: `http://localhost:5555`
-- Adminer: `http://localhost:8080`
-
-## API Documentation
-
-- Live Swagger: http://farsight.westeurope.cloudapp.azure.com/docs
-- Local Swagger: http://localhost:8000/docs
-
-The API covers:
-- summoner lookup and onboarding
-- ranked summary and profile statistics
-- match and gold-diff endpoints
-- tilt prediction
-- draft prediction
-- task status polling for async ingestion
-
-## Deployment Notes
-
-- Frontend deploy target: `Vercel`
-- Backend host: Azure VM (current backend host is `farsight.westeurope.cloudapp.azure.com`)
-- Database: `PostgreSQL / TimescaleDB`
-- Queue + cache: `Redis`
-
-Important production notes:
-
-- `FRONTEND_ORIGIN` must include the deployed frontend origin for CORS.
-- ML inference requires model artifacts in `backend/ml/models/`.
-- Meta JSON files are optional, but model and feature files are required:
-  - `tilt_v1.pkl`
-  - `tilt_v1_features.json`
-  - `draft_v1.pkl`
-  - `draft_v1_features.json`
-- Azure backend setup notes live in [infra/azure/README.md](infra/azure/README.md).
-
-## Results Snapshot
-
-Recent local retraining and dataset build outputs produced:
-
-- `91,470` participant rows exported from `9,147` matches
-- `18,294` draft training rows with `0` missing values
-- `172` unique champions represented in source data
-- `32,082` tilt training rows built from `1,668` eligible summoners
-
-## Repo Guide
-
-- [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, seeding, and test workflow
-- [backend/README.md](backend/README.md) for backend-specific commands
-- [infra/docker-compose.yml](infra/docker-compose.yml) for local infrastructure
-- [blueprints/lol_dashboard_blueprint.html](blueprints/lol_dashboard_blueprint.html) for the original system blueprint
-
-## Riot Notice
-
-Farsight Analytics was created under Riot Games' Legal Jibber Jabber policy using assets owned by Riot Games. Riot Games does not endorse or sponsor this project.
+Farsight is an independent project. Riot Games does not endorse or sponsor it. League of Legends and its associated assets belong to Riot Games.

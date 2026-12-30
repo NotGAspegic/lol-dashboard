@@ -1,9 +1,11 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, CheckCircle2, LoaderCircle, Sparkles } from "lucide-react";
+import { AlertCircle, CheckCircle2, RefreshCw, Sparkles, X, Clock3 } from "lucide-react";
 
+import styles from "./RefreshButton.module.css";
 import { getTaskStatus, refreshSummoner } from "@/lib/api";
 
 interface RefreshButtonProps {
@@ -14,6 +16,8 @@ type RefreshPhase =
   | "idle"
   | "queued"
   | "checking"
+  | "history"
+  | "background"
   | "ingesting"
   | "done"
   | "up_to_date"
@@ -38,6 +42,7 @@ interface RefreshSummary {
 
 interface RefreshTaskResult {
   fanout_task_id?: string;
+  not_found?: boolean;
 }
 
 interface FanoutTaskResult {
@@ -52,278 +57,196 @@ interface IngestTaskResult {
   not_found?: boolean;
 }
 
+const labels: Record<RefreshPhase, string> = {
+  idle: "",
+  queued: "Waiting for a refresh slot",
+  checking: "Checking your rank with Riot",
+  history: "Looking for new ranked matches",
+  ingesting: "Updating match history",
+  up_to_date: "Up to date",
+  done: "Profile updated",
+  background: "Still updating in the background",
+  error: "Refresh incomplete",
+};
+
+function Elapsed({ started }: { started: number }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [started]);
+  return <span aria-hidden="true" className={styles.elapsed}>{seconds}s</span>;
+}
+
 export default function RefreshButton({ puuid }: RefreshButtonProps) {
-  const [loading, setLoading] = useState(false);
   const [phase, setPhase] = useState<RefreshPhase>("idle");
-  const [message, setMessage] = useState("Pull the latest Riot data for this profile.");
-  const [detail, setDetail] = useState("Manual refresh uses the priority queue so your profile gets checked first.");
-  const [summary, setSummary] = useState<RefreshSummary | null>(null);
+  const [detail, setDetail] = useState("");
+  const [started, setStarted] = useState(0);
+  const [progress, setProgress] = useState({ finished: 0, total: 0 });
+  const loading = ["queued", "checking", "history", "ingesting"].includes(phase);
+  const success = phase === "done" || phase === "up_to_date";
   const mountedRef = useRef(true);
+  const router = useRouter();
   const queryClient = useQueryClient();
 
   useEffect(() => {
-    return () => {
-      mountedRef.current = false;
-    };
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
   }, []);
 
+  useEffect(() => {
+    if (!success) return;
+    const timer = window.setTimeout(() => setPhase("idle"), 6000);
+    return () => window.clearTimeout(timer);
+  }, [success]);
+
   const invalidateProfileQueries = () => {
-    queryClient.invalidateQueries({ queryKey: ["matches", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["champion-stats", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["stats-overview", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["tilt-prediction", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["ranked-summary", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["playstyle", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["matchups", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["damage-efficiency", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["vision-impact", puuid] });
-    queryClient.invalidateQueries({ queryKey: ["gold-curves", puuid] });
+    router.refresh();
+    for (const key of [
+      "insights", "ingestion-status", "kda-trend", "perf-scatter", "matches", "profile-history", "coach",
+      "champion-stats", "stats-overview", "tilt-prediction", "ranked-summary",
+      "playstyle", "matchups", "damage-efficiency", "vision-impact", "gold-curves",
+    ]) {
+      queryClient.invalidateQueries({ queryKey: [key, puuid] });
+    }
   };
 
-  const pollTask = async (taskId: string, pendingPhase: RefreshPhase, pendingMessage: string) => {
+  const pollTask = async (taskId: string, stage: "checking" | "history") => {
     while (mountedRef.current) {
-      const status = await getTaskStatus(taskId);
-      if (!terminalStatus(status.status)) {
-        setPhase(pendingPhase);
-        setMessage(pendingMessage);
-        await sleep(1500);
-        continue;
-      }
-      return status;
+      const task = await getTaskStatus(taskId);
+      if (task.status === "FAILURE") throw new Error("Task failed");
+      if (task.status === "SUCCESS") return task.result;
+      setPhase(stage === "checking" && task.status === "PENDING" ? "queued" : stage);
+      await sleep(1500);
     }
-
     return null;
   };
 
   const handleRefresh = async () => {
-    setLoading(true);
+    setStarted(Date.now());
     setPhase("queued");
-    setMessage("Refresh queued. Reserving a priority slot for your profile.");
-    setDetail("This checks Riot for a newer solo-queue match and live rank updates before ingest starts.");
-    setSummary(null);
+    setDetail("");
+    setProgress({ finished: 0, total: 0 });
 
     try {
       const accepted = await refreshSummoner(puuid);
-      const refreshTask = await pollTask(
-        accepted.task_id,
-        "checking",
-        "Checking Riot for newer ranked matches and rank changes."
-      );
-
-      if (!refreshTask || refreshTask.status === "FAILURE") {
-        throw new Error("refresh_failed");
+      const profile = await pollTask(accepted.task_id, "checking") as RefreshTaskResult | null;
+      if (!mountedRef.current) return;
+      if (profile?.not_found) {
+        setPhase("error");
+        setDetail("Riot couldn’t find this player.");
+        return;
       }
-
-      const refreshResult = (refreshTask.result ?? {}) as RefreshTaskResult;
-      const fanoutTaskId = typeof refreshResult.fanout_task_id === "string"
-        ? refreshResult.fanout_task_id
-        : null;
-
-      invalidateProfileQueries();
-
-      if (!fanoutTaskId) {
+      if (!profile?.fanout_task_id) {
+        invalidateProfileQueries();
         setPhase("done");
-        setMessage("Refresh completed.");
-        setDetail("Live rank data synced, but no incremental match fanout was needed for this profile.");
         return;
       }
 
-      const fanoutTask = await pollTask(
-        fanoutTaskId,
-        "checking",
-        "Comparing stored history with Riot's latest ranked match list."
-      );
-
-      if (!fanoutTask || fanoutTask.status === "FAILURE") {
-        throw new Error("fanout_failed");
-      }
-
-      const fanoutResult = (fanoutTask.result ?? {}) as FanoutTaskResult;
-      const dispatchedTasks = Array.isArray(fanoutResult.dispatched_tasks) ? fanoutResult.dispatched_tasks : [];
-      const dispatchedCount = typeof fanoutResult.dispatched_count === "number"
-        ? fanoutResult.dispatched_count
-        : dispatchedTasks.length;
-
-      if (dispatchedCount === 0) {
-        setPhase("up_to_date");
-        setMessage("No newer ranked solo matches were returned by Riot.");
-        setDetail("Your stored ranked history already matches Riot's latest solo queue window.");
+      setPhase("history");
+      const batch = await pollTask(profile.fanout_task_id, "history") as FanoutTaskResult | null;
+      if (!mountedRef.current) return;
+      const taskIds = (batch?.dispatched_tasks ?? [])
+        .map(task => task.task_id)
+        .filter((id): id is string => Boolean(id));
+      const total = batch?.dispatched_count ?? taskIds.length;
+      if (total === 0) {
         invalidateProfileQueries();
+        setPhase("up_to_date");
+        setDetail("No new ranked matches.");
         return;
       }
 
       setPhase("ingesting");
-      setMessage(`Ingesting ${dispatchedCount} new ranked ${dispatchedCount === 1 ? "match" : "matches"} from Riot.`);
-
-      const taskIds = dispatchedTasks
-        .map((task: { task_id?: string }) => task.task_id)
-        .filter((taskId: string | undefined): taskId is string => Boolean(taskId));
-
+      setProgress({ finished: 0, total });
       const deadline = Date.now() + 45000;
-      let lastStatuses: Awaited<ReturnType<typeof getTaskStatus>>[] = [];
-      while (mountedRef.current && Date.now() < deadline && taskIds.length > 0) {
-        const statuses = await Promise.all(taskIds.map((taskId: string) => getTaskStatus(taskId)));
-        lastStatuses = statuses;
-        invalidateProfileQueries();
-
-        if (statuses.every((status) => terminalStatus(status.status))) {
-          break;
+      const summary: RefreshSummary = {
+        inserted: 0, refreshed: 0, skipped: 0, notFound: 0, failed: 0, remaining: total,
+      };
+      // Count only completed tasks. Stop polling each match as soon as it finishes.
+      const pending = new Set(taskIds);
+      while (pending.size && mountedRef.current) {
+        const results = await Promise.all([...pending].map(async id =>
+          ({ id, task: await getTaskStatus(id) })
+        ));
+        if (!mountedRef.current) return;
+        const previous = summary.remaining;
+        for (const { id, task } of results) {
+          if (!terminalStatus(task.status)) continue;
+          pending.delete(id);
+          summary.remaining--;
+          const result = (task.result ?? {}) as IngestTaskResult;
+          if (task.status === "FAILURE") summary.failed++;
+          else if (result.not_found) summary.notFound++;
+          else if (result.inserted) summary.inserted++;
+          else if (result.refreshed) summary.refreshed++;
+          else if (result.skipped) summary.skipped++;
         }
-
+        setProgress({ finished: total - summary.remaining, total });
+        if (!pending.size || Date.now() >= deadline) break;
+        if (previous !== summary.remaining) invalidateProfileQueries();
         await sleep(2000);
       }
 
+      if (!mountedRef.current) return;
       invalidateProfileQueries();
-      const finalStatuses =
-        taskIds.length > 0
-          ? await Promise.all(taskIds.map((taskId: string) => getTaskStatus(taskId)))
-          : lastStatuses;
-      const refreshSummary = finalStatuses.reduce<RefreshSummary>(
-        (acc: RefreshSummary, status: Awaited<ReturnType<typeof getTaskStatus>>) => {
-          if (status.status === "FAILURE") {
-            acc.failed += 1;
-            return acc;
-          }
-
-          if (!terminalStatus(status.status)) {
-            acc.remaining += 1;
-            return acc;
-          }
-
-          const result = (status.result ?? {}) as IngestTaskResult;
-
-          if (result.not_found) acc.notFound += 1;
-          if (result.inserted) acc.inserted += 1;
-          else if (result.refreshed) acc.refreshed += 1;
-          else if (result.skipped) acc.skipped += 1;
-          return acc;
-        },
-        { inserted: 0, refreshed: 0, skipped: 0, notFound: 0, failed: 0, remaining: 0 }
-      );
-      setSummary(refreshSummary);
-      setPhase("done");
-      if (refreshSummary.inserted > 0) {
-        setMessage(
-          `${refreshSummary.inserted} new ranked ${refreshSummary.inserted === 1 ? "match" : "matches"} added.`
-        );
-      } else if (refreshSummary.refreshed > 0) {
-        setMessage(
-          `${refreshSummary.refreshed} ranked ${refreshSummary.refreshed === 1 ? "match was" : "matches were"} refreshed.`
-        );
-      } else {
-        setMessage(`Refresh completed. ${dispatchedCount} ranked ${dispatchedCount === 1 ? "match was" : "matches were"} checked.`);
-      }
-
-      const detailParts = [
-        refreshSummary.skipped > 0
-          ? `${refreshSummary.skipped} already tracked`
-          : null,
-        refreshSummary.notFound > 0
-          ? `${refreshSummary.notFound} unavailable from Riot`
-          : null,
-        refreshSummary.remaining > 0
-          ? `${refreshSummary.remaining} still finishing in worker`
-          : null,
-      ].filter(Boolean);
-      setDetail(
-        detailParts.length > 0
-          ? detailParts.join(" • ")
-          : "Profile caches were invalidated so the latest tracked data can re-render immediately."
-      );
-    } catch (error: unknown) {
-      const detail =
-        typeof error === "object" &&
-        error !== null &&
-        "response" in error &&
-        typeof (error as { response?: { status?: number } }).response?.status === "number"
-          ? (error as { response?: { status?: number } }).response?.status
-          : null;
-
-      if (detail === 429) {
-        setPhase("error");
-        setMessage("Refresh already triggered recently. Wait a few minutes and try again.");
-        setDetail("Riot rate limits are being respected, so the priority refresh lane is temporarily cooling down.");
-      } else {
-        setPhase("error");
-        setMessage("Refresh failed before Riot data could be synced.");
-        setDetail("No tracked data was changed. Try again in a minute if Riot or the worker lane was having trouble.");
-      }
-    } finally {
-      setLoading(false);
+      setDetail([
+        summary.inserted && `${summary.inserted} added`,
+        summary.refreshed && `${summary.refreshed} updated`,
+        summary.skipped && `${summary.skipped} already tracked`,
+        summary.notFound && `${summary.notFound} unavailable`,
+        summary.failed && `${summary.failed} failed`,
+        summary.remaining && `${summary.remaining} pending`,
+      ].filter(Boolean).join(" · "));
+      setPhase(summary.failed ? "error" : summary.remaining ? "background" : "done");
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const status = (error as { response?: { status?: number } } | null)?.response?.status;
+      setPhase("error");
+      setDetail(status === 429
+        ? "You can refresh once every five minutes."
+        : "Couldn’t confirm the update. Please try again later.");
     }
   };
 
-  const statusTone =
-    phase === "done" || phase === "up_to_date"
-      ? "text-green-300"
-      : phase === "error"
-        ? "text-red-300"
-        : "text-dim";
-  const phaseLabel =
-    phase === "idle"
-      ? "Manual refresh"
-      : phase === "queued"
-        ? "Queued"
-        : phase === "checking"
-          ? "Checking Riot"
-          : phase === "ingesting"
-            ? "Ingesting"
-            : phase === "up_to_date"
-              ? "Up to date"
-              : phase === "done"
-                ? "Completed"
-                : "Attention";
-
   return (
-    <div className="flex flex-col items-start gap-2 sm:items-end">
+    <>
       <button
+        type="button"
         aria-label="Refresh summoner data"
+        aria-busy={loading}
         onClick={handleRefresh}
         disabled={loading}
-        className="flex items-center gap-2 rounded-lg border border-primary/30 px-4 py-2 text-sm text-primary transition-colors hover:bg-primary/10 disabled:opacity-40"
+        className={styles.trigger}
       >
-        {loading ? (
-          <>
-            <LoaderCircle className="h-4 w-4 animate-spin" />
-            Refreshing
-          </>
-        ) : (
-          <>
-            <Sparkles className="h-4 w-4" />
-            Refresh
-          </>
-        )}
+        {loading ? <RefreshCw size={16} className={styles.spin}/> : success
+          ? <CheckCircle2 size={17} className={styles.check}/> : <Sparkles size={16}/>}
+        {loading ? "Syncing" : success ? "Synced" : "Refresh"}
       </button>
-      <div className="w-full max-w-md rounded-xl border border-primary/15 bg-surface2/45 px-3 py-3 sm:min-w-[320px]">
-        <div className={`flex items-center gap-2 text-xs font-mono uppercase tracking-[0.18em] ${statusTone}`}>
-          {phase === "done" || phase === "up_to_date" ? (
-            <CheckCircle2 className="h-3.5 w-3.5" />
-          ) : phase === "error" ? (
-            <AlertCircle className="h-3.5 w-3.5" />
-          ) : loading ? (
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
-          ) : null}
-          <span>{phaseLabel}</span>
-        </div>
-        <div className="mt-2 text-sm font-semibold text-white">{message}</div>
-        <div className="mt-1 text-xs leading-relaxed text-dim">{detail}</div>
-        {summary ? (
-          <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] font-mono uppercase tracking-wide text-dim">
-            <div className="rounded-lg border border-primary/10 bg-surface px-2 py-2">
-              Added <span className="text-white">{summary.inserted}</span>
-            </div>
-            <div className="rounded-lg border border-primary/10 bg-surface px-2 py-2">
-              Existing <span className="text-white">{summary.skipped}</span>
-            </div>
-            <div className="rounded-lg border border-primary/10 bg-surface px-2 py-2">
-              Refreshed <span className="text-white">{summary.refreshed}</span>
-            </div>
-            <div className="rounded-lg border border-primary/10 bg-surface px-2 py-2">
-              Missing <span className="text-white">{summary.notFound}</span>
-            </div>
+      {phase !== "idle" && (
+        <div className={styles.panel} data-phase={phase}>
+          {loading ? (
+            <span className={styles.signal} aria-hidden="true"><i/><i/><i/><i/></span>
+          ) : success ? <CheckCircle2 className={styles.check} size={19}/> :
+            phase === "background" ? <Clock3 size={19}/> : <AlertCircle size={19}/>}
+          <div className={styles.copy} role="status" aria-atomic="true">
+            <strong key={phase}>{labels[phase]}</strong>
+            {phase === "ingesting" && <span>{progress.finished} of {progress.total} checked</span>}
+            {detail && <span>{detail}</span>}
           </div>
-        ) : null}
-      </div>
-    </div>
+          {loading ? <Elapsed started={started}/> : (
+            <button type="button" className={styles.dismiss} aria-label="Dismiss refresh status"
+              onClick={() => setPhase("idle")}><X size={16}/></button>
+          )}
+          {loading && <div className={styles.track} aria-hidden="true">
+            {phase === "ingesting" && progress.finished > 0
+              ? <div className={styles.fill} style={{width: `${100*progress.finished/progress.total}%`}}/>
+              : <div className={styles.sweep}/>}
+          </div>}
+        </div>
+      )}
+    </>
   );
 }

@@ -29,3 +29,24 @@ Thumbs.db
 blueprints
 
 backend/ml/data/*.csv
+
+# Local settings, caches and credentials
+.env.*
+!.env.example
+*.log
+*.pyc
+*.pem
+*.key
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+backend/celerybeat-schedule*
+
+# Retired starter assets and old README charts
+/frontend/public/file.svg
+/frontend/public/globe.svg
+/frontend/public/next.svg
+/frontend/public/vercel.svg
+/frontend/public/window.svg
+/frontend/public/graph.png
+/frontend/public/tiltfarsight.png

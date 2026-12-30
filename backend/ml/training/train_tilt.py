@@ -13,7 +13,6 @@ from xgboost import XGBClassifier
 
 from ml.features.tilt_features import compute_tilt_features
 
-
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 MODELS_DIR = BASE_DIR / "models"

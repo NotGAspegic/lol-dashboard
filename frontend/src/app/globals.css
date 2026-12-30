@@ -13,51 +13,47 @@
 
 :root,
 [data-theme="dark"] {
-  --primary: #1e9be8;
-  --primary-dim: #1578b8;
-  --success: #4caf72;
-  --warning: #c89b3c;
-  --danger: #e8523c;
-  --surface: #0a1628;
-  --surface2: #0d1e3a;
-  --border-soft: rgba(30, 155, 232, 0.15);
-  --dim: #3a5070;
-  --muted-strong: #c8d5e6;
-  --app-bg: #060e1a;
-  --foreground: #dbe8f8;
-  --foreground-strong: #ffffff;
-  --nav-bg: rgba(10, 22, 40, 0.85);
+  --primary: #af9aff;
+  --primary-dim: #9274ed;
+  --success: #50d7bb;
+  --warning: #edbe69;
+  --danger: #fb7c98;
+  --surface: #14141f;
+  --surface2: #202030;
+  --border-soft: #ffffff14;
+  --dim: #9c9db5;
+  --muted-strong: #c9cadd;
+  --app-bg: #0c0c14;
+  --foreground: #dcdcea;
+  --foreground-strong: #fafaff;
+  --nav-bg: #0d0d17f5;
   --footer-bg: transparent;
-  --chart-grid: rgba(30, 155, 232, 0.08);
-  --chart-axis: #5f7597;
-  --chart-tooltip-bg: #0d1e3a;
-  --chart-tooltip-border: rgba(30, 155, 232, 0.28);
-  --panel-strong: rgba(9, 18, 34, 0.78);
-  --panel-soft: rgba(13, 30, 58, 0.38);
-  --panel-subtle: rgba(13, 30, 58, 0.28);
-  --panel-muted: rgba(13, 30, 58, 0.26);
-  --hero-card-bg: linear-gradient(135deg, rgba(10, 22, 40, 0.98) 0%, rgba(14, 31, 57, 0.96) 100%);
-  --hero-card-border: rgba(30, 155, 232, 0.22);
-  --hero-bg:
-    radial-gradient(circle at top, rgba(25, 126, 199, 0.22), transparent 38%),
-    linear-gradient(180deg, rgba(9, 18, 34, 0.96), rgba(7, 14, 26, 0.96));
-  --hero-accent: radial-gradient(circle at center, rgba(43, 192, 255, 0.14), transparent 48%);
-  --selection-bg: rgba(30, 155, 232, 0.3);
-  --selection-text: #e8f4ff;
+  --chart-grid: #ffffff0f;
+  --chart-axis: #989bb8;
+  --chart-tooltip-bg: #1c1c2d;
+  --chart-tooltip-border: #b6a0ff45;
+  --panel-strong: #151522;
+  --panel-soft: #202034aa;
+  --panel-subtle: #22223770;
+  --panel-muted: #22223766;
+  --hero-card-bg: linear-gradient(120deg, #211d37, #151521 70%);
+  --hero-card-border: #ae98fc33;
+  --selection-bg: #a390ff55;
+  --selection-text: white;
 }
 
 [data-theme="light"] {
-  --primary: #0e7bc0;
-  --primary-dim: #0a6199;
+  --primary: #6641c4;
+  --primary-dim: #522cac;
   --success: #2a8f56;
   --warning: #a67819;
   --danger: #c94434;
-  --surface: #f4f8fd;
-  --surface2: #e9f0f9;
+  --surface: #ffffff;
+  --surface2: #efeff8;
   --border-soft: rgba(14, 123, 192, 0.16);
-  --dim: #5f708a;
+  --dim: #616381;
   --muted-strong: #495e79;
-  --app-bg: #edf3fb;
+  --app-bg: #f4f4fa;
   --foreground: #203047;
   --foreground-strong: #0c1625;
   --nav-bg: rgba(243, 248, 253, 0.92);

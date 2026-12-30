@@ -18,6 +18,7 @@ def _ensure_sync_url(url: str) -> str:
     raise ValueError("DATABASE_URL must start with postgresql:// or postgresql+asyncpg://")
 
 
+DEFAULT_IMPORT_LIMIT_MB = settings.import_limit_mb
 SYNC_DATABASE_URL = _ensure_sync_url(settings.database_url)
 
 sync_engine = create_engine(
@@ -33,6 +34,14 @@ SyncSessionFactory = sessionmaker(
     expire_on_commit=False,
     autoflush=False,
 )
+
+
+def database_size_bytes(session: Session) -> int:
+    return int(session.scalar(text("SELECT pg_database_size(current_database())")))
+
+
+def import_limit_reached(session: Session) -> bool:
+    return database_size_bytes(session) >= DEFAULT_IMPORT_LIMIT_MB * 1_000_000
 
 
 def test_connection_sync() -> int:

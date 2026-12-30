@@ -1,105 +1,63 @@
-from __future__ import annotations
+import asyncio
+import shutil
+import subprocess
+import time
 
-from typing import Any, cast
-
-from riot import rate_limiter as rate_limiter_module
+import pytest
+from redis.asyncio import Redis
 from riot.rate_limiter import RiotDualBucketRateLimiter
 
 
-class _FakeRedis:
-    def __init__(self) -> None:
-        self._buckets: dict[str, dict[str, float]] = {}
+@pytest.mark.skipif(not shutil.which("redis-server"), reason="requires Redis server")
+def test_shared_rolling_windows(tmp_path):
+    socket = tmp_path / "test.sock"
+    server = subprocess.Popen([
+        "redis-server", "--port", "0", "--unixsocket", str(socket),
+        "--dir", str(tmp_path), "--save", "",
+    ])
 
-    def register_script(self, _script: str):
-        async def runner(*, keys: list[str], args: list[Any]) -> list[int]:
-            now_ms = int(args[0])
-            short_capacity = float(args[1])
-            short_refill_per_ms = float(args[2])
-            long_capacity = float(args[3])
-            long_refill_per_ms = float(args[4])
-            cost = float(args[5])
+    async def verify():
+        async with Redis(unix_socket_path=str(socket)) as redis:
+            clients = [RiotDualBucketRateLimiter(redis) for _ in range(3)]
+            regions = ["na1", "kr", "euw1"]
+            results = await asyncio.gather(*[
+                clients[i % 3].acquire(regions[i % 3]) for i in range(30)
+            ])
+            assert sum(r.allowed for r in results) == 20
+            assert (await clients[0].acquire()).retry_after_ms > 0
+            await asyncio.sleep(1.05)
+            assert (await clients[1].acquire()).long_remaining == 79
 
-            def load_bucket(key: str, capacity: float) -> tuple[float, int]:
-                bucket = self._buckets.get(key)
-                if bucket is None:
-                    return capacity, now_ms
-                return float(bucket["tokens"]), int(bucket["ts"])
+            # Preload an older burst still inside the rolling two-minute window.
+            sec, usec = await redis.time()
+            now = sec * 1000 + usec // 1000
+            await redis.lpush(clients[0].keys[1], *([now - 90000] * 79))
+            denied = await clients[2].acquire("kr")
+            assert not denied.allowed and 28000 < denied.retry_after_ms <= 30000
+            await clients[0].cooldown(60)
+            await clients[1].cooldown(1)
+            assert (await clients[2].acquire()).retry_after_ms > 58000
 
-            def refill(tokens: float, ts: int, capacity: float, refill_per_ms: float) -> float:
-                elapsed = max(0, now_ms - ts)
-                return min(capacity, tokens + (elapsed * refill_per_ms))
+            foreground = RiotDualBucketRateLimiter(redis, key_prefix="priority")
+            background = RiotDualBucketRateLimiter(redis, key_prefix="priority", background=True)
+            assert (await background.acquire("kr", tokens=16)).allowed
+            assert not (await background.acquire("euw1")).allowed
+            assert (await foreground.acquire("na1", tokens=4)).allowed
+            assert not (await foreground.acquire("kr")).allowed
+            await redis.lpush(foreground.keys[1], *([now - 60000] * 65))
+            await asyncio.sleep(1.05)
+            assert not (await background.acquire()).allowed
+            assert (await foreground.acquire(tokens=15)).allowed
+            assert not (await foreground.acquire()).allowed
+            await background.cooldown(20)
+            assert (await foreground.acquire()).retry_after_ms >= 19000
 
-            def wait_ms(tokens: float, refill_per_ms: float) -> int:
-                if tokens >= cost:
-                    return 0
-                if refill_per_ms <= 0:
-                    return 2_147_483_647
-                return int(-(-(cost - tokens) // refill_per_ms))
-
-            short_key, long_key = keys
-            short_tokens, short_ts = load_bucket(short_key, short_capacity)
-            long_tokens, long_ts = load_bucket(long_key, long_capacity)
-
-            short_tokens = refill(short_tokens, short_ts, short_capacity, short_refill_per_ms)
-            long_tokens = refill(long_tokens, long_ts, long_capacity, long_refill_per_ms)
-
-            allowed = short_tokens >= cost and long_tokens >= cost
-            if allowed:
-                short_tokens -= cost
-                long_tokens -= cost
-
-            self._buckets[short_key] = {"tokens": short_tokens, "ts": now_ms}
-            self._buckets[long_key] = {"tokens": long_tokens, "ts": now_ms}
-
-            if allowed:
-                return [1, 0, int(short_tokens), int(long_tokens)]
-
-            retry_ms = max(
-                wait_ms(short_tokens, short_refill_per_ms),
-                wait_ms(long_tokens, long_refill_per_ms),
-            )
-            return [0, retry_ms, int(short_tokens), int(long_tokens)]
-
-        return runner
-
-
-def test_dual_bucket_limiter_enforces_short_and_long_windows(monkeypatch) -> None:
-    fake_redis = _FakeRedis()
-    limiter = RiotDualBucketRateLimiter(
-        cast(Any, fake_redis),
-        short_limit=2,
-        short_window_seconds=1,
-        long_limit=3,
-        long_window_seconds=60,
-    )
-
-    current_time = {"value": 0.0}
-    monkeypatch.setattr(rate_limiter_module.time, "time", lambda: current_time["value"])
-
-    first = limiter.acquire("euw1")
-    second = limiter.acquire("euw1")
-
-    import asyncio
-
-    first_result = asyncio.run(first)
-    second_result = asyncio.run(second)
-
-    assert first_result.allowed is True
-    assert first_result.short_remaining == 1
-    assert first_result.long_remaining == 2
-    assert second_result.allowed is True
-    assert second_result.short_remaining == 0
-    assert second_result.long_remaining == 1
-
-    third_result = asyncio.run(limiter.acquire("euw1"))
-    assert third_result.allowed is False
-    assert third_result.retry_after_ms > 0
-
-    current_time["value"] = 1.0
-    fourth_result = asyncio.run(limiter.acquire("euw1"))
-    assert fourth_result.allowed is True
-    assert fourth_result.long_remaining == 0
-
-    fifth_result = asyncio.run(limiter.acquire("euw1"))
-    assert fifth_result.allowed is False
-    assert fifth_result.retry_after_ms > 0
+    try:
+        for _ in range(100):
+            if socket.exists():
+                break
+            time.sleep(.02)
+        asyncio.run(verify())
+    finally:
+        server.terminate()
+        server.wait(timeout=5)

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from prometheus_client import Counter
 
-
 riot_api_requests_total = Counter(
     "riot_api_requests_total",
     "Total Riot API HTTP responses observed by the backend.",

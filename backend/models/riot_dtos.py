@@ -52,6 +52,20 @@ class ParticipantDTO(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     puuid: str
+    participantId: int | None = Field(default=None, ge=1)
+    item0: int | None = None
+    item1: int | None = None
+    item2: int | None = None
+    item3: int | None = None
+    item4: int | None = None
+    item5: int | None = None
+    item6: int | None = None
+
+    @property
+    def inventory(self) -> list[int] | None:
+        slots = [getattr(self, f"item{i}") for i in range(7)]
+        return [v or 0 for v in slots] if any(v is not None for v in slots) else None
+
     kills: int
     deaths: int
     assists: int
@@ -128,3 +142,66 @@ class TimelineFrameDTO(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     participantFrames: list[ParticipantFrameDTO] = Field(default_factory=list)
+
+
+def validate_timeline_payload(timeline_payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate timeline frames and participant frame records using project DTOs."""
+    info = timeline_payload.get("info")
+    if not isinstance(info, dict):
+        raise TypeError("Timeline payload missing 'info' object.")
+
+    frames = info.get("frames")
+    if not isinstance(frames, list):
+        raise TypeError("Timeline payload missing 'info.frames' list.")
+
+    normalized_frames: list[dict[str, Any]] = []
+
+    for frame_index, frame in enumerate(frames):
+        if not isinstance(frame, dict):
+            raise TypeError(f"Timeline frame at index {frame_index} must be an object.")
+
+        timestamp = frame.get("timestamp")
+        if not isinstance(timestamp, int):
+            raise TypeError(
+                f"Timeline frame at index {frame_index} is missing integer 'timestamp'."
+            )
+
+        participant_frames_raw = frame.get("participantFrames")
+        if not isinstance(participant_frames_raw, (dict, list)):
+            raise TypeError(
+                f"Timeline frame at index {frame_index} has invalid 'participantFrames'."
+            )
+
+        participant_items = (
+            participant_frames_raw.items()
+            if isinstance(participant_frames_raw, dict)
+            else ((None, participant_frame) for participant_frame in participant_frames_raw)
+        )
+
+        participant_frames_payload: list[dict[str, Any]] = []
+        for participant_key, participant_frame in participant_items:
+            if not isinstance(participant_frame, dict):
+                raise TypeError(
+                    f"participantFrames entry in frame {frame_index} must be an object."
+                )
+
+            candidate_payload = dict(participant_frame)
+            if candidate_payload.get("participantId") is None and participant_key is not None:
+                candidate_payload["participantId"] = int(participant_key)
+
+            participant_frames_payload.append(candidate_payload)
+
+        frame_dto = TimelineFrameDTO.model_validate(
+            {"participantFrames": participant_frames_payload}
+        )
+        normalized_frames.append(
+            {
+                "timestamp": timestamp,
+                "participantFrames": [
+                    participant_frame.model_dump()
+                    for participant_frame in frame_dto.participantFrames
+                ],
+            }
+        )
+
+    return {"frames": normalized_frames}

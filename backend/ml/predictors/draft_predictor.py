@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pandas as pd
+from metrics import record_ml_prediction
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from metrics import record_ml_prediction
 
 try:
     from ...models.db import Match, MatchParticipant
@@ -14,6 +14,7 @@ try:
     from ..model_registry import load_model_registry
 except ImportError:
     from models.db import Match, MatchParticipant
+
     from ml.features.draft_features import compute_draft_features, compute_player_champion_history
     from ml.model_registry import load_model_registry
 
@@ -22,14 +23,14 @@ UNKNOWN_POSITION = "UNKNOWN"
 
 
 def _confidence_from_probability(probability: float) -> str:
-    if probability < 0.45 or probability > 0.75:
+    if probability < 0.25 or probability > 0.75:
         return "high"
     if 0.45 <= probability <= 0.55:
         return "low"
     return "moderate"
 
 
-async def _fetch_history_frame(session: AsyncSession) -> pd.DataFrame:
+async def _fetch_history_frame(session: AsyncSession, puuid: str, champions: list[int]) -> pd.DataFrame:
     rows = await session.execute(
         select(
             Match.gameId,
@@ -46,6 +47,9 @@ async def _fetch_history_frame(session: AsyncSession) -> pd.DataFrame:
             MatchParticipant.win,
         )
         .join(Match, Match.gameId == MatchParticipant.gameId)
+        # Player features need the whole profile. All other priors group by champion.
+        .where((MatchParticipant.puuid == puuid) | MatchParticipant.championId.in_(champions))
+        .order_by(Match.gameStartTimestamp.desc(), Match.gameId.desc())
     )
 
     records = [
@@ -127,9 +131,7 @@ async def predict_draft_win(
     player_champion_id: int,
     session: AsyncSession,
 ) -> dict[str, Any]:
-    history_df = await _fetch_history_frame(session)
-    if history_df.empty:
-        raise ValueError("No match history is available for draft prediction")
+    history_df = await _fetch_history_frame(session, puuid, ally_champion_ids + enemy_champion_ids)
 
     if player_champion_id not in ally_champion_ids:
         raise ValueError("player_champion_id must be included in ally_champion_ids")
@@ -143,6 +145,10 @@ async def predict_draft_win(
         game_version=game_version,
     )
 
+    return await asyncio.to_thread(_predict, prediction_row, history_df)
+
+
+def _predict(prediction_row: dict[str, Any], history_df: pd.DataFrame) -> dict[str, Any]:
     feature_row = compute_draft_features(prediction_row, history_df=history_df)
     player_history = compute_player_champion_history(prediction_row, history_df=history_df)
 
@@ -164,5 +170,5 @@ async def predict_draft_win(
         "confidence": _confidence_from_probability(win_probability),
         "player_champion_games": player_champion_games,
         "player_champion_winrate": player_champion_winrate,
-        "note": f"Based on {training_matches} training matches",
+        "note": f"Based on {training_matches} training matches" if training_matches else "Draft model estimate",
     }

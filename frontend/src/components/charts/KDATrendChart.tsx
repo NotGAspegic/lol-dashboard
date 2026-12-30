@@ -194,7 +194,7 @@ export default function KDATrendChart({ puuid }: KDATrendChartProps) {
             type="monotone"
             dataKey="kda"
             name="Per Game"
-            stroke="rgba(30,155,232,0.35)"
+            stroke="color-mix(in srgb, var(--primary) 60%, transparent)"
             strokeWidth={1.5}
             dot={(props: { cx?: number; cy?: number; payload?: KDATrendPoint }) => {
               const { cx, cy, payload } = props;
@@ -216,7 +216,7 @@ export default function KDATrendChart({ puuid }: KDATrendChartProps) {
             type="monotone"
             dataKey="rolling_avg"
             name="5-Game Avg"
-            stroke="color-mix(in srgb, var(--foreground-strong) 78%, transparent)"
+            stroke="var(--primary)"
             strokeWidth={2.5}
             dot={false}
             activeDot={false}

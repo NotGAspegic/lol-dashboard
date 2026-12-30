@@ -1,6 +1,7 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
+import { Suspense, useMemo, useState, useSyncExternalStore } from "react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -274,55 +275,18 @@ function DraftPageContent() {
       return [];
     }
   }, [savedDraftSnapshot]);
-  const [patch, setPatch] = useState("16.8.1");
-  const [champions, setChampions] = useState<ChampionOption[]>([]);
-  const [loadingChampions, setLoadingChampions] = useState(true);
+  const {data:catalog, isLoading:loadingChampions} = useChampionCatalog();
+  const patch = catalog?.patch ?? "16.8.1";
+  const champions = useMemo(() => Object.values(catalog?.map ?? {}).sort(
+    (a,b) => a.name.localeCompare(b.name)
+  ), [catalog]);
   const [blueTeam, setBlueTeam] = useState<Array<number | null>>(Array(TEAM_SIZE).fill(null));
   const [redTeam, setRedTeam] = useState<Array<number | null>>(Array(TEAM_SIZE).fill(null));
   const [playerSlot, setPlayerSlot] = useState(0);
   const [activeSlot, setActiveSlot] = useState<string | null>(null);
   const [slotQueries, setSlotQueries] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    let cancelled = false;
 
-    async function loadChampions() {
-      try {
-        const versionsRes = await fetch("https://ddragon.leagueoflegends.com/api/versions.json");
-        const versions = (await versionsRes.json()) as string[];
-        const latestPatch = versions[0] ?? "16.8.1";
-        const championRes = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${latestPatch}/data/en_US/champion.json`
-        );
-        const payload = await championRes.json();
-        const options = Object.entries(payload.data as Record<string, { key: string; name: string }>)
-          .map(([key, champion]) => ({
-            id: parseInt(champion.key, 10),
-            key,
-            name: champion.name,
-          }))
-          .sort((left, right) => left.name.localeCompare(right.name));
-
-        if (!cancelled) {
-          setPatch(latestPatch);
-          setChampions(options);
-        }
-      } catch {
-        if (!cancelled) {
-          setChampions([]);
-        }
-      } finally {
-        if (!cancelled) {
-          setLoadingChampions(false);
-        }
-      }
-    }
-
-    loadChampions();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const allSelectedIds = useMemo(
     () => new Set([...blueTeam, ...redTeam].filter((value): value is number => value != null)),
@@ -472,7 +436,7 @@ function DraftPageContent() {
         <div className="flex items-center justify-between">
           <div>
             <div className="text-xs font-mono uppercase tracking-wider text-dim">{teamLabel} Team</div>
-            <div className="text-lg font-semibold text-white">{teamLabel} Draft</div>
+            <div className={team === "blue" ? "text-xl font-bold text-blue-400" : "text-xl font-bold text-red-400"}>{teamLabel} Draft</div>
           </div>
           {team === "blue" && playerChampionId != null ? (
             <div className="rounded-full border border-primary/25 bg-primary/10 px-3 py-1 text-xs font-mono uppercase tracking-wider text-primary">
@@ -512,11 +476,11 @@ function DraftPageContent() {
 
   return (
     <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-2">
-        <div className="text-xs font-mono uppercase tracking-wider text-dim">Draft Analyzer</div>
-        <div className="rounded-xl border border-primary/15 bg-surface2/35 px-4 py-3 text-sm text-dim">
-          Build both drafts, choose your blue-side role, then save comps you want to revisit.
-          The prediction becomes more useful when you open this tool from a tracked summoner profile.
+      <div className="flex flex-col gap-5">
+        <div className="page-banner">
+          <div className="eyebrow">Team builder</div>
+          <h1>Draft Analyzer</h1>
+          <p>Choose your role and fill both teams to compare win probabilities.</p>
         </div>
         {recentChampionIds.length > 0 ? (
           <div className="rounded-xl border border-primary/10 bg-surface2/30 px-4 py-3">
@@ -562,7 +526,7 @@ function DraftPageContent() {
             </div>
           </div>
         ) : null}
-        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.15fr)_minmax(280px,0.85fr)]">
+        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,0.8fr)_minmax(0,1.25fr)_minmax(360px,1fr)]">
           <div className="min-w-0 rounded-xl border border-primary/12 bg-surface2/20 p-3">
             <label className="mb-2 block text-xs font-mono uppercase tracking-wider text-dim">
               Tracked Summoner
@@ -599,12 +563,12 @@ function DraftPageContent() {
           </div>
 
           <div className="min-w-0 rounded-xl border border-primary/12 bg-surface2/20 p-3">
-            <div className="rounded-lg border border-primary/15 bg-surface px-4 py-3 text-sm text-dim">
+            <div className="mb-2 text-xs font-medium text-dim">
               {hasAllPicks
                 ? `Draft locked in • ${playerSlotLabel(playerSlot)}`
                 : `${filledCount}/10 picks filled • ${playerSlotLabel(playerSlot)}`}
             </div>
-            <div className="mt-3 grid gap-2 sm:grid-cols-3 xl:grid-cols-1 2xl:grid-cols-3">
+            <div className="draft-actions grid gap-2 grid-cols-3">
               <button
                 type="button"
                 onClick={saveCurrentDraft}
@@ -612,7 +576,7 @@ function DraftPageContent() {
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-primary/20 bg-surface px-4 text-sm text-white transition-colors hover:border-primary/40 hover:bg-surface2 disabled:opacity-40"
               >
                 <Bookmark size={16} />
-                Save Comp
+                Save
               </button>
               <button
                 type="button"
@@ -628,7 +592,7 @@ function DraftPageContent() {
                 className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-primary/20 bg-surface px-4 text-sm text-white transition-colors hover:border-primary/40 hover:bg-surface2"
               >
                 <Shuffle size={16} />
-                Random Draft
+                Randomize
               </button>
             </div>
           </div>
@@ -709,10 +673,10 @@ function DraftPageContent() {
           <Skeleton className="h-[420px] w-full rounded-lg" />
         </div>
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px_minmax(0,1fr)] lg:items-start">
+        <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_320px_minmax(0,1fr)] lg:items-start">
           {renderTeamColumn("blue")}
 
-          <Card className="sticky top-20 flex flex-col items-center gap-4 p-5">
+          <Card className="xl:sticky top-20 flex flex-col items-center gap-4 p-5">
             {hasAllPicks ? (
               !initialPuuid.trim() ? (
                 <div className="flex min-h-[260px] flex-col items-center justify-center gap-4 text-center">
@@ -749,7 +713,7 @@ function DraftPageContent() {
                         {draftQuery.data.confidence.replaceAll("_", " ")}
                       </div>
                       <div className="mt-1 text-xs text-dim">
-                        Higher confidence usually means this player-champion pairing has enough tracked examples.
+                        Confidence reflects how far the prediction is from a 50/50 outcome.
                       </div>
                     </div>
                     <div className="rounded-lg border border-primary/10 bg-surface2/35 px-3 py-3">
@@ -793,9 +757,10 @@ function DraftPageFallback() {
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-2">
-        <div className="text-xs font-mono uppercase tracking-wider text-dim">Draft Analyzer</div>
-        <div className="rounded-xl border border-primary/15 bg-surface2/35 px-4 py-3 text-sm text-dim">
-          Loading draft tools...
+        <div className="page-banner">
+          <div className="eyebrow">Team builder</div>
+          <h1>Draft Analyzer</h1>
+          <p>Choose your role and fill both teams to compare win probabilities.</p>
         </div>
       </div>
       <div className="grid gap-6 lg:grid-cols-[1fr_320px_1fr]">

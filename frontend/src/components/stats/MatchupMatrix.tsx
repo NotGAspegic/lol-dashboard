@@ -1,6 +1,7 @@
 "use client";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
 
-import { useMemo, useState, useEffect } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import ChampionIconClient from "@/components/ui/ChampionIconClient";
 import Skeleton from "@/components/ui/Skeleton";
@@ -10,30 +11,7 @@ interface MatchupMatrixProps {
   puuid: string;
 }
 
-function useChampionNames(ids: number[]) {
-  const [names, setNames] = useState<Record<number, string>>({});
-  useEffect(() => {
-    if (ids.length === 0) return;
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const map: Record<number, string> = {};
-        for (const c of Object.values(champions)) {
-          const id = parseInt(c.key);
-          if (ids.includes(id)) map[id] = c.name;
-        }
-        setNames(map);
-      })
-      .catch(() => {});
-  }, [ids.join(",")]);
-  return names;
-}
+
 
 export default function MatchupMatrix({ puuid }: MatchupMatrixProps) {
   const [sort, setSort] = useState<"worst" | "best">("worst");
@@ -49,8 +27,7 @@ export default function MatchupMatrix({ puuid }: MatchupMatrixProps) {
     return data.filter((d) => d.games >= minGames);
   }, [data, minGames]);
 
-  const ids = useMemo(() => [...new Set(filtered.map((f) => f.enemy_champion_id))], [filtered]);
-  const names = useChampionNames(ids);
+  const names = useChampionCatalog().data?.names ?? {};
 
   const sorted = useMemo(() => {
     const copy = [...filtered];

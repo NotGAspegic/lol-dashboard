@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import httpx
-import pytest
-
 import main
+import pytest
 
 
 class _FakeRedisClient:

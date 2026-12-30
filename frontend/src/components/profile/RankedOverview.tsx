@@ -5,6 +5,8 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Flame, Shield, Swords, TrendingUp, UserRound } from "lucide-react";
 
+import { apex } from "./history";
+import LpHistory from "./LpHistory";
 import Card from "@/components/ui/Card";
 import {
   getRankedSummary,
@@ -13,12 +15,6 @@ import {
   RankedTrendPoint,
   RoleSummary,
 } from "@/lib/api";
-
-const APEX_TARGETS: Record<string, { target: number; label: string }> = {
-  MASTER: { target: 200, label: "GM target" },
-  GRANDMASTER: { target: 500, label: "Challenger target" },
-  CHALLENGER: { target: 1000, label: "Apex LP" },
-};
 
 const ROLE_META: Record<string, { short: string; label: string; accent: string }> = {
   TOP: { short: "TOP", label: "Top", accent: "#4DB8FF" },
@@ -57,106 +53,7 @@ function tierAccent(tier?: string | null): string {
 
 function formatTierName(queue: RankedQueueSummary): string {
   const tier = queue.tier.charAt(0) + queue.tier.slice(1).toLowerCase();
-  return queue.rank ? `${tier} ${queue.rank}` : tier;
-}
-
-function formatRankLabel(point: Pick<RankHistoryPoint, "tier" | "rank">): string {
-  const tier = point.tier.charAt(0) + point.tier.slice(1).toLowerCase();
-  return point.rank ? `${tier} ${point.rank}` : tier;
-}
-
-function formatShortDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-
-  return new Intl.DateTimeFormat("en-GB", {
-    day: "numeric",
-    month: "short",
-  }).format(date);
-}
-
-function formatShortDateTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-
-  return new Intl.DateTimeFormat("en-GB", {
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(date);
-}
-
-function formatDaysAgo(value: string, latestValue: string): string {
-  const current = new Date(value).getTime();
-  const latest = new Date(latestValue).getTime();
-  if (Number.isNaN(current) || Number.isNaN(latest)) return formatShortDate(value);
-
-  const deltaDays = Math.max(0, Math.round((latest - current) / (1000 * 60 * 60 * 24)));
-  if (deltaDays === 0) return "Today";
-  if (deltaDays === 1) return "1 day ago";
-  return `${deltaDays} days ago`;
-}
-
-function rankDivisionValue(rank: string | null): number {
-  switch ((rank ?? "").toUpperCase()) {
-    case "IV":
-      return 0;
-    case "III":
-      return 1;
-    case "II":
-      return 2;
-    case "I":
-      return 3;
-    default:
-      return 0;
-  }
-}
-
-function tierBaseValue(tier: string): number {
-  switch (tier.toUpperCase()) {
-    case "IRON":
-      return 0;
-    case "BRONZE":
-      return 4;
-    case "SILVER":
-      return 8;
-    case "GOLD":
-      return 12;
-    case "PLATINUM":
-      return 16;
-    case "EMERALD":
-      return 20;
-    case "DIAMOND":
-      return 24;
-    case "MASTER":
-      return 28;
-    case "GRANDMASTER":
-      return 32;
-    case "CHALLENGER":
-      return 36;
-    default:
-      return 0;
-  }
-}
-
-function historyScore(point: RankHistoryPoint): number {
-  const apexTier = ["MASTER", "GRANDMASTER", "CHALLENGER"].includes(point.tier.toUpperCase());
-  const divisionValue = apexTier ? 0 : rankDivisionValue(point.rank);
-  const lpWeight = apexTier ? 1 / 1000 : 1 / 100;
-  return tierBaseValue(point.tier) + divisionValue + point.league_points * lpWeight;
-}
-
-function isSameCalendarDay(left: string, right: string): boolean {
-  const leftDate = new Date(left);
-  const rightDate = new Date(right);
-  if (Number.isNaN(leftDate.getTime()) || Number.isNaN(rightDate.getTime())) return false;
-
-  return (
-    leftDate.getUTCFullYear() === rightDate.getUTCFullYear() &&
-    leftDate.getUTCMonth() === rightDate.getUTCMonth() &&
-    leftDate.getUTCDate() === rightDate.getUTCDate()
-  );
+  return queue.rank && !apex(queue.tier) ? `${tier} ${queue.rank}` : tier;
 }
 
 function countSnapshotDays(history: RankHistoryPoint[]): number {
@@ -315,18 +212,8 @@ function getLpProgress(queue: RankedQueueSummary): {
   rightLabel: string;
   centerLabel: string;
 } {
-  const apexTarget = APEX_TARGETS[queue.tier.toUpperCase()];
-  if (apexTarget) {
-    return {
-      percent: Math.max(6, Math.min(100, (queue.league_points / apexTarget.target) * 100)),
-      leftLabel: "0 LP",
-      rightLabel: apexTarget.label,
-      centerLabel: `${queue.league_points} LP`,
-    };
-  }
-
   return {
-    percent: Math.max(4, Math.min(100, queue.league_points)),
+    percent: Math.max(0, Math.min(100, queue.league_points)),
     leftLabel: "0 LP",
     rightLabel: "100 LP",
     centerLabel: `${queue.league_points} LP`,
@@ -381,268 +268,6 @@ function RecentFormSparkline({
       <div className="mt-2 flex items-center justify-between text-[11px] font-mono uppercase tracking-wide text-dim">
         <span>Older</span>
         <span>Latest {trend.length}</span>
-      </div>
-    </div>
-  );
-}
-
-function LpHistoryChart({
-  history,
-  color,
-}: {
-  history: RankHistoryPoint[];
-  color: string;
-}) {
-  if (history.length === 0) {
-    return (
-      <div className="flex h-36 items-center justify-center rounded-lg border border-primary/10 bg-surface/40 text-xs font-mono text-dim">
-        No LP snapshots yet
-      </div>
-    );
-  }
-
-  if (history.length === 1) {
-    const point = history[0];
-
-    return (
-      <div className="rounded-lg border border-primary/10 p-4" style={{ background: "var(--panel-strong)" }}>
-        <div className="flex min-h-36 flex-col justify-between gap-4 rounded-lg border border-dashed border-primary/10 p-4" style={{ background: "var(--panel-subtle)" }}>
-          <div className="text-[11px] font-mono uppercase tracking-wide text-dim">Single ranked snapshot</div>
-          <div className="flex items-end justify-between gap-4">
-            <div>
-              <div className="text-xs font-mono uppercase tracking-wide text-dim">
-                {point.tier} {point.rank ?? ""}
-              </div>
-              <div className="mt-1 text-2xl font-semibold" style={{ color }}>
-                {point.league_points} LP
-              </div>
-            </div>
-            <div className="text-right text-[11px] font-mono uppercase tracking-wide text-dim">
-              Snapshot history needs at least 2 points
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const scoredHistory = history.map((point) => ({
-    ...point,
-    score: historyScore(point),
-  }));
-  const values = scoredHistory.map((point) => point.score);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const uniqueSnapshotDays = new Set(
-    history.map((point) => {
-      const date = new Date(point.captured_at);
-      if (Number.isNaN(date.getTime())) return point.captured_at;
-      return `${date.getUTCFullYear()}-${date.getUTCMonth()}-${date.getUTCDate()}`;
-    })
-  ).size;
-  const latestPoint = scoredHistory.at(-1) ?? scoredHistory[0];
-  const peakPoint = scoredHistory.reduce((best, point) => (point.score > best.score ? point : best), scoredHistory[0]);
-  const sparseHistory =
-    scoredHistory.length < 3 ||
-    uniqueSnapshotDays < 3 ||
-    Math.abs(max - min) < 0.02;
-
-  if (sparseHistory) {
-    const earliestPoint = scoredHistory[0];
-    const delta = latestPoint.league_points - earliestPoint.league_points;
-    const sameDayWindow = isSameCalendarDay(earliestPoint.captured_at, latestPoint.captured_at);
-
-    return (
-      <div className="rounded-lg border border-primary/10 p-3" style={{ background: "var(--panel-strong)" }}>
-        <div className="mb-3 flex items-center justify-between gap-4">
-          <div className="flex items-baseline gap-2">
-            <span className="text-sm font-semibold text-white">Last 30d</span>
-            <span className={`text-xs font-mono ${delta >= 0 ? "text-green-400" : "text-red-400"}`}>
-              {delta >= 0 ? "+" : ""}
-              {delta} LP
-            </span>
-          </div>
-          <span className="text-xs font-mono uppercase tracking-wide text-dim">
-            Peak: {formatRankLabel(peakPoint)} {peakPoint.league_points} LP
-          </span>
-        </div>
-
-        <div className="rounded-lg border border-primary/10 p-4" style={{ background: "var(--panel-muted)" }}>
-          <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wide text-dim">
-            <span>{sameDayWindow ? "Earlier snapshot" : formatShortDate(earliestPoint.captured_at)}</span>
-            <span>{formatShortDate(latestPoint.captured_at)}</span>
-          </div>
-
-          <div className="relative mt-6 h-16">
-            <div className="absolute left-6 right-6 top-1/2 h-px -translate-y-1/2 border-t border-dashed border-primary/20" />
-            <div className="absolute left-6 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center">
-              <span className="h-4 w-4 rounded-full border-2 border-white shadow-[0_0_18px_color-mix(in_srgb,var(--warning)_35%,transparent)]" style={{ background: "var(--warning)" }} />
-            </div>
-            <div className="absolute right-6 top-1/2 flex translate-x-1/2 -translate-y-1/2 items-center justify-center">
-              <span
-                className="h-4 w-4 rounded-full border-2 border-white shadow-[0_0_18px_color-mix(in_srgb,var(--primary)_30%,transparent)]"
-                style={{ backgroundColor: color }}
-              />
-            </div>
-          </div>
-
-          <div className="mt-2 grid grid-cols-2 gap-4">
-            <div>
-              <div className="text-xs font-mono uppercase tracking-wide text-dim">
-                {sameDayWindow ? formatShortDateTime(earliestPoint.captured_at) : formatRankLabel(earliestPoint)}
-              </div>
-              <div className="mt-1 text-lg font-semibold text-white">
-                {formatRankLabel(earliestPoint)}
-              </div>
-              <div className="text-sm text-dim">{earliestPoint.league_points} LP</div>
-            </div>
-            <div className="text-right">
-              <div className="text-xs font-mono uppercase tracking-wide text-dim">
-                {formatShortDateTime(latestPoint.captured_at)}
-              </div>
-              <div className="mt-1 text-lg font-semibold text-white">
-                {formatRankLabel(latestPoint)}
-              </div>
-              <div className="text-sm font-semibold" style={{ color }}>
-                {latestPoint.league_points} LP
-              </div>
-            </div>
-          </div>
-
-          <div className="mt-4 text-[11px] font-mono uppercase tracking-wide text-dim">
-            Collecting daily LP snapshots. The full 30d rank chart appears after more snapshot days are stored.
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const range = Math.max(max - min, 1.25);
-  const width = 520;
-  const height = 184;
-  const paddingX = 8;
-  const paddingTop = 12;
-  const paddingBottom = 26;
-  const graphWidth = width - paddingX * 2;
-  const graphHeight = height - paddingTop - paddingBottom;
-  const step = scoredHistory.length === 1 ? 0 : graphWidth / (scoredHistory.length - 1);
-  const points = scoredHistory
-    .map((point, index) => {
-      const x = paddingX + index * step;
-      const normalized = (point.score - min) / range;
-      const y = height - paddingBottom - normalized * graphHeight;
-      return `${x},${y}`;
-    })
-    .join(" ");
-  const circles = scoredHistory.map((point, index) => {
-    const x = paddingX + index * step;
-    const normalized = (point.score - min) / range;
-    const y = height - paddingBottom - normalized * graphHeight;
-    return { ...point, x, y };
-  });
-  const xAxisLabels = [
-    circles[0],
-    circles[Math.floor((circles.length - 1) / 2)],
-    circles.at(-1),
-  ].filter((point, index, arr): point is NonNullable<typeof point> => Boolean(point) && arr.findIndex((candidate) => candidate?.captured_at === point?.captured_at) === index);
-
-  return (
-    <div className="rounded-lg border border-primary/10 bg-[rgba(9,18,34,0.78)] p-3">
-      <div className="mb-3 flex items-center justify-between gap-4">
-        <div className="flex items-baseline gap-2">
-          <span className="text-sm font-semibold text-white">Last 30d</span>
-          <span className={`text-xs font-mono ${latestPoint.score >= scoredHistory[0].score ? "text-green-400" : "text-red-400"}`}>
-            {latestPoint.score >= scoredHistory[0].score ? "+" : ""}
-            {latestPoint.league_points - scoredHistory[0].league_points} LP
-          </span>
-        </div>
-        <span className="text-xs font-mono uppercase tracking-wide text-dim">
-          Peak: {formatRankLabel(peakPoint)} {peakPoint.league_points} LP
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-48 w-full">
-        <defs>
-          <linearGradient id="lpHistoryFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.24" />
-            <stop offset="100%" stopColor={color} stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {[0.25, 0.5, 0.75].map((ratio) => {
-          const y = paddingTop + graphHeight * ratio;
-          return (
-            <line
-              key={ratio}
-              x1={paddingX}
-              y1={y}
-              x2={width - paddingX}
-              y2={y}
-              stroke="color-mix(in srgb, var(--chart-axis) 30%, transparent)"
-              strokeDasharray="4 6"
-            />
-          );
-        })}
-        {xAxisLabels.map((point) => (
-          <line
-            key={point.captured_at}
-            x1={point.x}
-            y1={paddingTop}
-            x2={point.x}
-            y2={height - paddingBottom}
-            stroke="color-mix(in srgb, var(--chart-axis) 22%, transparent)"
-            strokeDasharray="3 6"
-          />
-        ))}
-        <path
-          d={`M ${circles.map((point) => `${point.x} ${point.y}`).join(" L ")} L ${circles.at(-1)?.x ?? width - paddingX} ${height - paddingBottom} L ${circles[0]?.x ?? paddingX} ${height - paddingBottom} Z`}
-          fill="url(#lpHistoryFill)"
-        />
-        <polyline
-          fill="none"
-          stroke={color}
-          strokeWidth="3.5"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          points={points}
-        />
-        {circles.map((point) => {
-          const isPeak = point.captured_at === peakPoint.captured_at;
-          const isLatest = point.captured_at === latestPoint.captured_at;
-          if (!isPeak && !isLatest) return null;
-
-          return (
-            <g key={`${point.captured_at}-${isPeak ? "peak" : "latest"}`}>
-              <circle cx={point.x} cy={point.y} r="8" fill={`${color}30`} />
-              <circle cx={point.x} cy={point.y} r="5.5" fill={isPeak ? "var(--warning)" : color} stroke="var(--selection-text)" strokeWidth="1.5" />
-            </g>
-          );
-        })}
-        <line x1={paddingX} y1={height - paddingBottom} x2={width - paddingX} y2={height - paddingBottom} stroke="color-mix(in srgb, var(--chart-axis) 45%, transparent)" strokeDasharray="4 4" />
-      </svg>
-      <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] font-mono uppercase tracking-wide text-dim">
-        {xAxisLabels.map((point, index) => (
-          <span
-            key={`${point.captured_at}-label`}
-            className={index === 1 ? "text-center" : index === 2 ? "text-right" : "text-left"}
-          >
-            {formatDaysAgo(point.captured_at, latestPoint.captured_at)}
-          </span>
-        ))}
-      </div>
-      <div className="mt-3 rounded-lg border border-primary/10 p-3" style={{ background: "var(--panel-soft)" }}>
-        <div className="text-xs font-mono uppercase tracking-wide text-dim">
-          Latest snapshot
-        </div>
-        <div className="mt-1 flex items-baseline justify-between gap-3">
-          <div className="text-sm font-semibold text-white">
-            {formatRankLabel(latestPoint)}
-          </div>
-          <div className="text-lg font-semibold" style={{ color }}>
-            {latestPoint.league_points} LP
-          </div>
-        </div>
-        <div className="mt-1 text-[11px] font-mono uppercase tracking-wide text-dim">
-          {formatShortDate(latestPoint.captured_at)}
-        </div>
       </div>
     </div>
   );
@@ -705,10 +330,10 @@ function RankedCoverageStrip({
       <div className="min-w-0 rounded-lg border border-primary/10 bg-surface2/45 p-3">
         <div className="text-[11px] font-mono uppercase tracking-wide text-dim">LP Chart Mode</div>
         <div className="mt-1 text-lg font-semibold text-white">
-          {snapshotDays >= 3 ? "Trend" : snapshotDays >= 1 ? "Snapshot" : "Pending"}
+          {snapshotDays >= 2 ? "Trend" : snapshotDays >= 1 ? "Snapshot" : "Pending"}
         </div>
         <div className="text-[11px] text-dim">
-          {snapshotDays >= 3 ? "Enough history for a real curve" : "Collecting daily coverage"}
+          {snapshotDays >= 2 ? "Daily rank history" : "Collecting daily coverage"}
         </div>
       </div>
       <div className="min-w-0 rounded-lg border border-primary/10 bg-surface2/45 p-3">
@@ -883,7 +508,7 @@ function QueueCard({
         ) : null}
       </div>
 
-      <div className="flex flex-col gap-2">
+      {!apex(queue.tier) && <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between text-sm font-semibold">
           <span style={{ color: accent }}>{progress.centerLabel}</span>
           {compact ? (
@@ -913,7 +538,7 @@ function QueueCard({
           <span>{progress.leftLabel}</span>
           <span>{progress.rightLabel}</span>
         </div>
-      </div>
+      </div>}
 
       <QueueStatusPills queue={queue} />
     </Card>
@@ -968,7 +593,7 @@ export default function RankedOverview({ puuid }: { puuid: string }) {
   }
 
   const soloAccent = tierAccent(solo?.tier);
-  const liveLookupUnavailable = liveRankStatus === "missing_region";
+  const liveLookupUnavailable = liveRankStatus === "missing_region" || liveRankStatus === "riot_error";
   const noLiveEntry = liveRankStatus === "no_entry";
   const soloSnapshotDays = countSnapshotDays(soloHistory);
   const trackedGames = recent?.games ?? 0;
@@ -995,6 +620,7 @@ export default function RankedOverview({ puuid }: { puuid: string }) {
         </Card>
       ) : null}
 
+      <LpHistory solo={soloHistory} flex={flexHistory}/>
       <QueueCard
         label="Solo Queue"
         queue={solo}
@@ -1074,15 +700,7 @@ export default function RankedOverview({ puuid }: { puuid: string }) {
                   </div>
                 </div>
               ) : null}
-              {soloHistory.length > 0 ? (
-                <div className="flex flex-col gap-3">
-                  <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wide text-dim">
-                    <span>LP History</span>
-                    <span>{soloHistory.length} snapshots • {soloSnapshotDays} days</span>
-                  </div>
-                  <LpHistoryChart history={soloHistory} color={soloAccent} />
-                </div>
-              ) : (
+              {recent && (
                 <div className="flex flex-col gap-3">
                   <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-wide text-dim">
                     <span>Recent Form</span>

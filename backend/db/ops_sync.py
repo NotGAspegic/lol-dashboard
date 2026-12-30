@@ -1,20 +1,18 @@
 from __future__ import annotations
 
+import logging
+import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
+from models.db import Match, MatchParticipant, MatchTimelineFrame, RankSnapshot, Summoner
+from models.riot_dtos import LeagueEntryDTO, ParticipantDTO, SummonerDTO
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
-
-from models.db import Match, MatchParticipant, MatchTimelineFrame, RankSnapshot, Summoner
-from models.riot_dtos import LeagueEntryDTO, MatchDTO, ParticipantDTO, SummonerDTO
 from utils.riot_identity import build_riot_id_slug
 
-import time
-
-import logging
 logger = logging.getLogger(__name__)
 
 
@@ -47,6 +45,7 @@ def upsert_summoner_sync(session: Session, dto: SummonerDTO, region: str) -> Non
             "tag_line": stmt.excluded.tag_line if dto.tagLine else Summoner.tag_line,
             "riot_id_slug": stmt.excluded.riot_id_slug if riot_id_slug else Summoner.riot_id_slug,
             "region": stmt.excluded.region,
+            "last_updated": datetime.now(UTC),
         },
     )
 
@@ -64,7 +63,7 @@ def upsert_rank_snapshots_sync(
     if not normalized_puuid or not entries:
         return
 
-    timestamp = captured_at or datetime.now(timezone.utc)
+    timestamp = captured_at or datetime.now(UTC)
     snapshot_date = timestamp.date()
     rows = [
         {
@@ -96,43 +95,22 @@ def upsert_rank_snapshots_sync(
     session.execute(upsert_stmt)
 
 
-def upsert_match_sync(session: Session, dto: MatchDTO) -> bool:
-    """Insert a match row if absent; return True when inserted, False when skipped."""
-    existing_match_id = session.scalar(
-        select(Match.gameId).where(Match.gameId == dto.info.gameId)
+def _unchanged(session, model, where, rows):
+    """Avoid rewriting an identical snapshot, preserving slot and frame ordering."""
+    fields = list(rows[0])
+    existing = session.execute(
+        select(*(getattr(model, field) for field in fields)).where(where).order_by(model.id)
+    ).all()
+    return len(existing) == len(rows) and all(
+        tuple(saved) == tuple(new[key] for key in fields) for saved, new in zip(existing, rows)
     )
-    if existing_match_id is not None:
-        return False
-
-    winning_teams = {participant.teamId for participant in dto.participants if participant.win}
-    if not winning_teams:
-        raise ValueError("Could not determine winning_team from participants.")
-    if len(winning_teams) > 1:
-        raise ValueError("Found multiple winning teams in participants payload.")
-
-    winning_team = winning_teams.pop()
-    if winning_team not in {100, 200}:
-        raise ValueError(f"Unexpected winning_team value: {winning_team}")
-
-    payload = {
-        "gameId": dto.info.gameId,
-        "gameDuration": dto.info.gameDuration,
-        "gameStartTimestamp": dto.info.gameStartTimestamp,
-        "queueId": dto.info.queueId,
-        "gameVersion": dto.info.gameVersion,
-    }
-
-    stmt = insert(Match).values(**payload).on_conflict_do_nothing(
-        index_elements=[Match.gameId]
-    )
-    result = session.execute(stmt)
-    return bool(result.rowcount and result.rowcount > 0)
 
 
 def upsert_participants_sync(
     session: Session,
     match_id: int,
     participants: list[ParticipantDTO],
+    *, new_match: bool = False,
 ) -> None:
     """Upsert participants for a match by replacing the existing participant set."""
     game_duration_seconds = session.scalar(
@@ -177,6 +155,8 @@ def upsert_participants_sync(
             {
                 "gameId": match_id,
                 "puuid": participant.puuid,
+                "riot_slot": participant.participantId,
+                "items": participant.inventory,
                 "kills": participant.kills,
                 "deaths": participant.deaths,
                 "assists": participant.assists,
@@ -195,7 +175,12 @@ def upsert_participants_sync(
             }
         )
 
-    session.execute(delete(MatchParticipant).where(MatchParticipant.gameId == match_id))
+    # An empty Riot reply must never clear a previously saved roster.
+    if rows and not new_match:
+        target = MatchParticipant.gameId == match_id
+        if _unchanged(session, MatchParticipant, target, rows):
+            return
+        session.execute(delete(MatchParticipant).where(target))
     if rows:
         t0 = time.perf_counter()
         session.execute(insert(MatchParticipant), rows)
@@ -231,7 +216,8 @@ def _extract_frames(timeline_dto: object) -> list[object]:
     return list(frames)
 
 
-def upsert_timeline_frames_sync(session: Session, match_id: int, timeline_dto: object) -> None:
+def upsert_timeline_frames_sync(session: Session, match_id: int, timeline_dto: object,
+                                *, new_match: bool = False) -> None:
     """Upsert match timeline frames by replacing existing rows for a given match."""
     frames = _extract_frames(timeline_dto)
     rows: list[dict[str, object]] = []
@@ -243,7 +229,7 @@ def upsert_timeline_frames_sync(session: Session, match_id: int, timeline_dto: o
 
         frame_timestamp_ms = int(frame_timestamp)
         minute = frame_timestamp_ms // 60000
-        frame_timestamp_dt = datetime.fromtimestamp(frame_timestamp_ms / 1000, tz=timezone.utc)
+        frame_timestamp_dt = datetime.fromtimestamp(frame_timestamp_ms / 1000, tz=UTC)
         participant_frames = _value(frame, "participantFrames", [])
 
         if isinstance(participant_frames, dict):
@@ -280,15 +266,17 @@ def upsert_timeline_frames_sync(session: Session, match_id: int, timeline_dto: o
                 }
             )
 
-    session.execute(
-            delete(MatchTimelineFrame).where(MatchTimelineFrame.match_id == match_id)
-        )
+    if rows and not new_match:
+        target = MatchTimelineFrame.match_id == match_id
+        if _unchanged(session, MatchTimelineFrame, target, rows):
+            return
+        session.execute(delete(MatchTimelineFrame).where(target))
     if rows:
-            t0 = time.perf_counter()
-            session.execute(insert(MatchTimelineFrame), rows)
-            logger.debug(
-                "timeline bulk insert: %.0fms (match_id=%s, rows=%s)",
-                (time.perf_counter() - t0) * 1000,
-                match_id,
-                len(rows),
+        t0 = time.perf_counter()
+        session.execute(insert(MatchTimelineFrame), rows)
+        logger.debug(
+            "timeline bulk insert: %.0fms (match_id=%s, rows=%s)",
+            (time.perf_counter() - t0) * 1000,
+            match_id,
+            len(rows),
         )

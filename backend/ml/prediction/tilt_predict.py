@@ -7,12 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import shap
 import pandas as pd
+import shap
 from joblib import load
 
 from ml.features.shap_reasons import top_reasons
-
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 MODELS_DIR = BASE_DIR / "models"

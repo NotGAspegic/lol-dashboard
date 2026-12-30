@@ -13,14 +13,14 @@ function formatRelative(value: string | null): string {
 
   const deltaMs = Date.now() - parsed.getTime();
   const minutes = Math.max(0, Math.floor(deltaMs / 60000));
-  if (minutes < 1) return "Updated just now";
-  if (minutes < 60) return `Updated ${minutes}m ago`;
+  if (minutes < 1) return "Last game just now";
+  if (minutes < 60) return `Last game ${minutes}m ago`;
 
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `Updated ${hours}h ago`;
+  if (hours < 24) return `Last game ${hours}h ago`;
 
   const days = Math.floor(hours / 24);
-  return `Updated ${days}d ago`;
+  return `Last game ${days}d ago`;
 }
 
 export default function DataFreshnessBadge({
@@ -50,7 +50,7 @@ export default function DataFreshnessBadge({
 
     if (query.data.pending_tasks > 0) {
       return {
-        title: `${query.data.pending_tasks} match${query.data.pending_tasks === 1 ? "" : "es"} still ingesting`,
+        title: `${query.data.pending_tasks} player task${query.data.pending_tasks === 1 ? "" : "s"} running`,
         detail: query.data.last_ingested
           ? `${formatRelative(query.data.last_ingested)} • ${query.data.total_matches} tracked`
           : "Queued work is still catching up.",
@@ -72,6 +72,8 @@ export default function DataFreshnessBadge({
       tone: "text-green-300",
     };
   }, [query.data, query.isLoading, timelineMissing]);
+
+  if (compact && !timelineMissing) return <span className="text-xs text-dim" title={copy.detail}>{query.isError ? "Update time unavailable" : copy.title}</span>;
 
   return (
     <div

@@ -8,7 +8,6 @@ from typing import Any
 
 import pandas as pd
 
-
 TAG_ORDER = ("Fighter", "Mage", "Support", "Marksman", "Tank", "Assassin")
 ROLE_ORDER = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
 
@@ -33,7 +32,7 @@ def _coerce_champion_ids(value: Any, field_name: str) -> list[int]:
             value = []
 
     if not isinstance(value, Sequence) or isinstance(value, (bytes, bytearray)):
-        raise ValueError(f"{field_name} must be a sequence of champion ids")
+        raise TypeError(f"{field_name} must be a sequence of champion ids")
 
     champion_ids = [int(champion_id) for champion_id in value]
     if len(champion_ids) != 5:
@@ -52,7 +51,7 @@ def _coerce_strings(value: Any, field_name: str) -> list[str]:
             value = []
 
     if not isinstance(value, Sequence) or isinstance(value, (bytes, bytearray)):
-        raise ValueError(f"{field_name} must be a sequence of strings")
+        raise TypeError(f"{field_name} must be a sequence of strings")
 
     values = [str(item) for item in value]
     if len(values) != 5:

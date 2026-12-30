@@ -7,17 +7,14 @@ from typing import Any
 
 from joblib import load as joblib_load
 
-
 BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
-DATA_DIR = BASE_DIR / "data"
 TILT_MODEL_PATH = MODELS_DIR / "tilt_v1.pkl"
 TILT_FEATURES_PATH = MODELS_DIR / "tilt_v1_features.json"
 TILT_META_PATH = MODELS_DIR / "tilt_v1_meta.json"
 DRAFT_MODEL_PATH = MODELS_DIR / "draft_v1.pkl"
 DRAFT_FEATURES_PATH = MODELS_DIR / "draft_v1_features.json"
 DRAFT_META_PATH = MODELS_DIR / "draft_v1_meta.json"
-DRAFT_DATASET_PATH = DATA_DIR / "draft_training.csv"
 
 
 @lru_cache(maxsize=1)
@@ -70,23 +67,9 @@ def load_draft_metadata() -> dict[str, Any]:
 
 @lru_cache(maxsize=1)
 def load_draft_training_match_count() -> int:
-    if not DRAFT_DATASET_PATH.exists():
-        return 0
-
-    unique_match_ids: set[str] = set()
-    with DRAFT_DATASET_PATH.open() as handle:
-        header = handle.readline().strip().split(",")
-        if "gameId" not in header:
-            return 0
-        game_id_index = header.index("gameId")
-
-        for line in handle:
-            fields = line.strip().split(",")
-            if game_id_index >= len(fields):
-                continue
-            unique_match_ids.add(fields[game_id_index])
-
-    return len(unique_match_ids)
+    # The draft dataset builder emits both team perspectives for every match.
+    # An exported CSV may be newer than the model selected by retraining.
+    return int(load_draft_metadata().get("training_samples") or 0) // 2
 
 
 @lru_cache(maxsize=1)

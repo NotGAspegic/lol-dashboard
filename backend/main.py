@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import importlib
 import logging
+import time
 from contextlib import asynccontextmanager
-from typing import Any, Type
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from api import admin
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 
-Instrumentator: Type[Any] | None = None
+Instrumentator: type[Any] | None = None
 try:
     from prometheus_fastapi_instrumentator import Instrumentator
 except ImportError:  # pragma: no cover - local dev can run without metrics installed
@@ -38,7 +41,7 @@ test_connection = database_module.test_connection
 logger = logging.getLogger(__name__)
 
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=logging.INFO,
     format="%(levelname)s %(name)s - %(message)s",
 )
 
@@ -76,14 +79,33 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.app_name,
-    debug=settings.debug,
+    debug=settings.debug and settings.environment == "development",
     lifespan=lifespan,
 )
 
 if Instrumentator is not None:
-    Instrumentator().instrument(app).expose(app)
+    Instrumentator().instrument(app)
 else:
-    logger.warning("prometheus_fastapi_instrumentator is not installed; /metrics is disabled")
+    logger.warning("FastAPI instrumentation unavailable")
+
+
+@app.get("/metrics", include_in_schema=False, dependencies=[Depends(admin.require_admin)])
+def private_metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST, headers=admin.PRIVATE)
+
+
+@app.middleware("http")
+async def record_requests(request, call_next):
+    start = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        path = request.url.path
+        if path.startswith(settings.api_v1_prefix + "/") and not path.startswith(settings.api_v1_prefix + "/admin/"):
+            admin.RECENT.append(((time.perf_counter()-start)*1000, status))
 
 app.add_middleware(
     CORSMiddleware,
@@ -94,6 +116,7 @@ app.add_middleware(
 )
 
 app.include_router(v1_router, prefix=settings.api_v1_prefix)
+app.include_router(admin.router, prefix=settings.api_v1_prefix)
 
 
 @app.get("/")

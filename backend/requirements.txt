@@ -3,7 +3,7 @@ uvicorn
 httpx
 pydantic
 pydantic-settings
-sqlalchemy
+sqlalchemy>=2.0,<2.1
 asyncpg
 psycopg2-binary
 alembic

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pandas as pd
-
 from ml.features.tilt_features import compute_tilt_features
 
 

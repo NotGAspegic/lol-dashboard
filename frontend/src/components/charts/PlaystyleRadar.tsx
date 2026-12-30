@@ -25,14 +25,7 @@ const AXIS_EMOJI = {
   consistency: "🎲",
 };
 
-const AXIS_LABELS = {
-  aggression: "Aggression",
-  farming: "Farming",
-  vision: "Vision",
-  objective_control: "Objectives",
-  teamfight: "Teamfight",
-  consistency: "Consistency",
-};
+
 
 export default function PlaystyleRadar({ puuid }: PlaystyleRadarProps) {
   const { data, isLoading, isError } = useQuery({

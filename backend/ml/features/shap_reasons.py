@@ -4,7 +4,6 @@ from collections.abc import Sequence
 
 import numpy as np
 
-
 FEATURE_TEMPLATES = {
     "consecutive_losses": lambda v: f"You've lost {int(v)} games in a row",
     "kda_slope": lambda v: f"Your KDA has been {'improving' if v > 0 else 'declining'} recently ({v:+.2f}/game)",

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getChampionStats, ChampionStat } from "@/lib/api";
 import ChampionIconClient from "@/components/ui/ChampionIconClient";
@@ -46,7 +47,7 @@ function SortArrow({ active, dir }: { active: boolean; dir: SortDir }) {
 export default function ChampionStatsTable({ puuid }: ChampionStatsTableProps) {
   const [sortKey, setSortKey] = useState<SortKey>("games");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
-  const [minGames, setMinGames] = useState(3);
+  const [minGames, setMinGames] = useState(1);
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ["champion-stats", puuid],
@@ -97,7 +98,7 @@ export default function ChampionStatsTable({ puuid }: ChampionStatsTableProps) {
         {/* Min games filter — always visible */}
         <div className="flex items-center gap-3">
           <span className="text-dim text-xs font-mono">Min games:</span>
-          {[3, 5, 10].map((n) => (
+          {[1, 3, 5, 10].map((n) => (
             <button
               key={n}
               onClick={() => setMinGames(n)}
@@ -179,7 +180,7 @@ export default function ChampionStatsTable({ puuid }: ChampionStatsTableProps) {
       {/* Min games filter */}
       <div className="flex items-center gap-3">
         <span className="text-dim text-xs font-mono">Min games:</span>
-        {[3, 5, 10].map((n) => (
+        {[1, 3, 5, 10].map((n) => (
           <button
             key={n}
             onClick={() => setMinGames(n)}
@@ -270,25 +271,6 @@ export default function ChampionStatsTable({ puuid }: ChampionStatsTableProps) {
 
 // separate mini client component to resolve champion name
 function ChampionName({ championId }: { championId: number }) {
-  const [name, setName] = useState<string>("...");
-
-  useEffect(() => {
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const found = Object.values(champions).find(
-          (c) => parseInt(c.key) === championId
-        );
-        if (found) setName(found.name);
-      })
-      .catch(() => setName("Unknown"));
-  }, [championId]);
-
+  const name = useChampionCatalog().data?.names[championId] ?? `#${championId}`;
   return <span className="text-white text-sm">{name}</span>;
 }

@@ -1,6 +1,7 @@
 import requests
 from config import settings
 
+
 def main():
     api_key = settings.riot_api_key.get_secret_value()
     platform = settings.riot_platform

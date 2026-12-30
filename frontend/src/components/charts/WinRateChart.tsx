@@ -1,7 +1,8 @@
 "use client";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
 
 import { useState } from "react";
-import { useEffect } from "react";
+
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart,
@@ -28,34 +29,7 @@ function barColor(winrate: number): string {
   return "#E8523C";
 }
 
-function useChampionNames(championIds: number[]) {
-  const [names, setNames] = useState<Record<number, string>>({});
 
-  useEffect(() => {
-    if (championIds.length === 0) return;
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const map: Record<number, string> = {};
-        for (const [, c] of Object.entries(champions)) {
-          const id = parseInt(c.key);
-          if (championIds.includes(id)) {
-            map[id] = c.name;
-          }
-        }
-        setNames(map);
-      })
-      .catch(() => {});
-  }, [championIds.join(",")]);
-
-  return names;
-}
 
 function CustomTooltip({
   active,
@@ -95,7 +69,7 @@ const MinGamesFilter = ({
 }) => (
   <div className="flex items-center gap-3">
     <span className="text-dim text-xs font-mono">Min games:</span>
-    {[3, 5, 10].map((n) => (
+    {[1, 3, 5, 10].map((n) => (
       <button
         key={n}
         onClick={() => setMinGames(n)}
@@ -112,7 +86,7 @@ const MinGamesFilter = ({
 );
 
 export default function WinRateChart({ puuid }: WinRateChartProps) {
-  const [minGames, setMinGames] = useState(3);
+  const [minGames, setMinGames] = useState(1);
 
   const { data, isLoading, isError } = useQuery({
     queryKey: ["champion-stats", puuid],
@@ -124,8 +98,7 @@ export default function WinRateChart({ puuid }: WinRateChartProps) {
     .sort((a: ChampionStat, b: ChampionStat) => b.games - a.games)
     .slice(0, 8);
 
-  const championIds = filtered.map((c: ChampionStat) => c.championId);
-  const names = useChampionNames(championIds);
+  const names = useChampionCatalog().data?.names ?? {};
 
   const chartData = filtered.map((c: ChampionStat) => ({
     ...c,

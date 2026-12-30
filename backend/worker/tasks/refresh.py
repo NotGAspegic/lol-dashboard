@@ -1,21 +1,27 @@
 import asyncio
 import logging
+import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 from celery import shared_task
-from sqlalchemy import select
-
 from config import settings
-from database_sync import SyncSessionFactory
+from database_sync import (
+    DEFAULT_IMPORT_LIMIT_MB,
+    SyncSessionFactory,
+    database_size_bytes,
+    import_limit_reached,
+)
 from db.ops_sync import upsert_rank_snapshots_sync, upsert_summoner_sync
 from models.db import Summoner
 from models.riot_dtos import SummonerDTO
 from riot.client import RiotClient
+from sqlalchemy import select
+from utils.cache import invalidate_profiles
+from utils.operations import OPS, connection, report, sample_size
+
 from worker.tasks.ingest import ingest_summoner_matches
-
-from datetime import datetime, timedelta, timezone
-
 
 logger = logging.getLogger(__name__)
 
@@ -38,55 +44,18 @@ def _normalize_regions(region: str) -> tuple[str, str]:
     return normalized_region, platform_region
 
 
-def _invalidate_profile_cache_sync(puuid: str) -> None:
-    try:
-        import redis as redis_sync
-
-        r = redis_sync.from_url(settings.redis_url, decode_responses=True)
-        keys_to_delete = [
-            f"summoner:{puuid}",
-            f"ranked_summary:{puuid}",
-            f"champion_stats:{puuid}",
-            f"stats_overview:{puuid}",
-            f"tilt_prediction:{puuid}",
-            f"damage_efficiency:{puuid}",
-            f"vision_impact:{puuid}",
-            f"matchups:{puuid}",
-            f"playstyle:{puuid}",
-            f"perf_scatter:{puuid}",
-        ]
-        r.delete(*keys_to_delete)
-
-        for pattern in [
-            f"matches:{puuid}:*",
-            f"gold_curves:{puuid}:*",
-            f"kda_trend:{puuid}:*",
-        ]:
-            cursor = 0
-            while True:
-                cursor, keys = r.scan(cursor, match=pattern, count=100)
-                if keys:
-                    r.delete(*keys)
-                if cursor == 0:
-                    break
-
-        r.close()
-        logger.debug("Cache invalidated for puuid=%s", puuid)
-    except Exception:
-        logger.warning("Cache invalidation failed for puuid=%s", puuid, exc_info=True)
-
-
 async def _fetch_ranked_entries(
     *,
     puuid: str,
     platform_region: str,
+    background: bool = False,
 ) -> list:
     if not puuid:
         return []
 
     async with RiotClient(
         settings.riot_api_key.get_secret_value(),
-        redis_url=settings.redis_url,
+        redis_url=settings.redis_url, background=background,
     ) as riot_client:
         return await riot_client.get_ranked_entries_by_puuid(
             puuid=puuid,
@@ -107,6 +76,7 @@ def refresh_summoner(
     count: int = 20,
     queue: int = 420,
     dispatch_queue: str = "ingestion",
+    scheduled: bool = False,
 ) -> dict[str, Any]:
     """Refresh profile data and trigger incremental match fanout from stored cursor."""
     normalized_puuid = puuid.strip()
@@ -122,7 +92,11 @@ def refresh_summoner(
     if not normalized_dispatch_queue:
         raise ValueError("dispatch_queue cannot be empty.")
 
+    background = normalized_dispatch_queue != "priority_ingestion"
     with SyncSessionFactory() as session:
+        # A scheduled player may wait hours in Redis after the first size check.
+        if scheduled and import_limit_reached(session):
+            return {"dispatched": False, "reason": "storage_cutoff"}
         stored_cursor = session.scalar(
             select(Summoner.match_history_cursor).where(Summoner.puuid == normalized_puuid)
         )
@@ -130,7 +104,7 @@ def refresh_summoner(
     async def _fetch_summoner_profile() -> SummonerDTO:
         async with RiotClient(
             settings.riot_api_key.get_secret_value(),
-            redis_url=settings.redis_url,
+            redis_url=settings.redis_url, background=background,
         ) as riot_client:
             summoner = await riot_client.get_summoner_by_puuid(
                 puuid=normalized_puuid,
@@ -194,14 +168,14 @@ def refresh_summoner(
             f"Summoner refresh puuid mismatch: requested {normalized_puuid}, received {summoner_dto.puuid}."
         )
 
+    # Quota waits must never hold a transaction or a row lock.
+    ranked_entries = asyncio.run(_fetch_ranked_entries(
+        puuid=normalized_puuid, platform_region=platform_region, background=background,
+    ))
     with SyncSessionFactory() as session:
-        upsert_summoner_sync(session, summoner_dto , region=normalized_region)
-        ranked_entries = asyncio.run(
-            _fetch_ranked_entries(
-                puuid=normalized_puuid,
-                platform_region=platform_region,
-            )
-        )
+        if scheduled and import_limit_reached(session):
+            return {"dispatched": False, "reason": "storage_cutoff"}
+        upsert_summoner_sync(session, summoner_dto, region=normalized_region)
         upsert_rank_snapshots_sync(session, normalized_puuid, ranked_entries)
         session.commit()
 
@@ -212,6 +186,8 @@ def refresh_summoner(
             "queue": queue,
             "since_match_id": stored_cursor,
             "dispatch_queue": normalized_dispatch_queue,
+            "scheduled": scheduled,
+            "automatic": scheduled and background,
         },
         queue=normalized_dispatch_queue,
     )
@@ -226,7 +202,7 @@ def refresh_summoner(
         fanout_async.id,
     )
 
-    _invalidate_profile_cache_sync(normalized_puuid)
+    invalidate_profiles(settings.redis_url, [normalized_puuid])
 
     return {
         "puuid": normalized_puuid,
@@ -260,7 +236,7 @@ def onboard_summoner(
     region: str,
     queue: int = 420,
 ) -> dict[str, Any]:
-    """Run first-time onboarding by dispatching a full 100-match fanout without a cursor."""
+    """Run first-time onboarding with up to 20 recent matches."""
     normalized_game_name = game_name.strip()
     normalized_tag_line = tag_line.strip()
     normalized_region, platform_region = _normalize_regions(region)
@@ -350,13 +326,13 @@ def onboard_summoner(
                 "dispatched": False,
             }
 
-        upsert_summoner_sync(session, summoner_dto , region=normalized_region)
-        ranked_entries = asyncio.run(
-            _fetch_ranked_entries(
-                puuid=summoner_dto.puuid,
-                platform_region=platform_region,
-            )
-        )
+    ranked_entries = asyncio.run(_fetch_ranked_entries(
+        puuid=summoner_dto.puuid, platform_region=platform_region,
+    ))
+    with SyncSessionFactory() as session:
+        if import_limit_reached(session):
+            return {"dispatched": False, "reason": "storage_cutoff"}
+        upsert_summoner_sync(session, summoner_dto, region=normalized_region)
         upsert_rank_snapshots_sync(session, summoner_dto.puuid, ranked_entries)
         session.commit()
 
@@ -366,8 +342,9 @@ def onboard_summoner(
             "count": 20,
             "queue": queue,
             "since_match_id": None,
+            "dispatch_queue": "priority_ingestion",
         },
-        queue="ingestion",
+        queue="priority_ingestion",
     )
 
     logger.info(
@@ -376,7 +353,7 @@ def onboard_summoner(
         summoner_dto.puuid,
         normalized_region,
         platform_region,
-        100,
+        20,
         fanout_async.id,
     )
 
@@ -384,7 +361,7 @@ def onboard_summoner(
         "puuid": summoner_dto.puuid,
         "region": normalized_region,
         "platform_region": platform_region,
-        "requested_count": 100,
+        "requested_count": 20,
         "fanout_task_id": fanout_async.id,
         "already_tracked": False,
         "dispatched": True,
@@ -410,7 +387,7 @@ def snapshot_summoner_rank(
 ) -> dict[str, Any]:
     """Fetch current ranked queue data and persist a daily snapshot for one tracked summoner."""
     normalized_puuid = puuid.strip()
-    normalized_region, platform_region = _normalize_regions(region)
+    _, platform_region = _normalize_regions(region)
 
     with SyncSessionFactory() as session:
         summoner = session.scalar(select(Summoner).where(Summoner.puuid == normalized_puuid))
@@ -436,7 +413,7 @@ def snapshot_summoner_rank(
         upsert_rank_snapshots_sync(session, normalized_puuid, ranked_entries)
         session.commit()
 
-    _invalidate_profile_cache_sync(normalized_puuid)
+    invalidate_profiles(settings.redis_url, [normalized_puuid])
 
     return {
         "puuid": normalized_puuid,
@@ -449,31 +426,60 @@ def snapshot_summoner_rank(
     name="worker.tasks.refresh.refresh_all_tracked_summoners",
 )
 def refresh_all_tracked_summoners() -> dict[str, Any]:
-    """Periodic task: fan out a refresh_summoner job for every tracked summoner."""
-    six_hours_ago = datetime.now(timezone.utc) - timedelta(hours=6)
+    """Claim a small rolling batch. Never enqueue the whole tracked table."""
+    client = connection()
+    batch = settings.auto_refresh_batch
 
+    def finish(reason, dispatched=0):
+        report("scheduler", reason=reason, dispatched=dispatched)
+        return {"dispatched": dispatched, "reason": reason}
+
+    if not client.set(OPS + "tick", "1", nx=True, ex=55):
+        return {"dispatched": 0, "reason": "duplicate_tick"}
+    if not settings.auto_refresh_enabled:
+        return finish("disabled")
+    if client.get(OPS + "riot-denied"):
+        return finish("riot_denied")
+    if client.llen("ingestion") >= batch * 2:
+        return finish("backlog")
+    # Avoid continuously waking an idle database. Changing the cutoff or
+    # refresh window takes effect immediately on the next worker restart.
+    rest_key = OPS + f"rest:{settings.auto_refresh_hours}:{DEFAULT_IMPORT_LIMIT_MB}"
+    rest = client.get(rest_key)
+    if rest in ("idle", "storage_cutoff"):
+        return finish(rest)
+    cursor = client.get(OPS + "cursor") or ""
+    cutoff = datetime.now(UTC) - timedelta(hours=settings.auto_refresh_hours)
     with SyncSessionFactory() as db:
+        used = database_size_bytes(db)
+        sample_size(client, used, time.time())
+        if used >= DEFAULT_IMPORT_LIMIT_MB * 1_000_000:
+            client.setex(rest_key, 900, "storage_cutoff")
+            return finish("storage_cutoff")
+        # Keyset rotation also moves past accounts that consistently return 404.
         rows = db.execute(
-            select(Summoner.puuid, Summoner.region).where(
-                Summoner.last_updated < six_hours_ago
-            )
+            select(Summoner.puuid, Summoner.region)
+            .where(Summoner.last_updated < cutoff)
+            .order_by(Summoner.puuid <= cursor, Summoner.puuid)
+            .limit(batch * 4)
         ).all()
 
     if not rows:
-        logger.info("refresh_all_tracked_summoners: no summoners to refresh")
-        return {"dispatched": 0}
+        client.setex(rest_key, 900, "idle")
+        return finish("idle")
 
-    for i, (puuid, region) in enumerate(rows):
-        refresh_summoner.apply_async(
-            args=[puuid, region],
-            countdown=i * 10,
-            queue="refresh",
-        )
-
-    logger.info(
-        "refresh_all_tracked_summoners dispatched %s refresh jobs", len(rows)
-    )
-    return {"dispatched": len(rows)}
+    dispatched = 0
+    for puuid, region in rows:
+        if client.set(OPS + "lease:" + puuid, "1", nx=True, ex=900):
+            refresh_summoner.apply_async(
+                args=[puuid, region], kwargs={"scheduled": True},
+                queue="ingestion", expires=300,
+            )
+            dispatched += 1
+        if dispatched == batch:
+            break
+    client.setex(OPS + "cursor", 86400, puuid)
+    return finish("dispatched" if dispatched else "leased", dispatched)
 
 
 @shared_task(

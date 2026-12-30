@@ -1,4 +1,5 @@
 "use client";
+import { useChampionCatalog } from "@/lib/useChampionCatalog";
 
 import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -22,30 +23,7 @@ interface PerformanceScatterProps {
   puuid: string;
 }
 
-function useChampionNames(ids: number[]) {
-  const [names, setNames] = useState<Record<number, string>>({});
-  useMemo(() => {
-    if (ids.length === 0) return;
-    fetch("https://ddragon.leagueoflegends.com/api/versions.json")
-      .then((r) => r.json())
-      .then(async (versions: string[]) => {
-        const patch = versions[0];
-        const res = await fetch(
-          `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`
-        );
-        const data = await res.json();
-        const champions = data.data as Record<string, { key: string; name: string }>;
-        const map: Record<number, string> = {};
-        for (const c of Object.values(champions)) {
-          const id = parseInt(c.key);
-          if (ids.includes(id)) map[id] = c.name;
-        }
-        setNames(map);
-      })
-      .catch(() => {});
-  }, [ids.join(",")]);
-  return names;
-}
+
 
 function CustomTooltip({ active, payload }: { active?: boolean; payload?: { payload: ScatterPoint }[] }) {
   if (!active || !payload || payload.length === 0) return null;
@@ -74,12 +52,7 @@ function CustomTooltip({ active, payload }: { active?: boolean; payload?: { payl
   );
 }
 
-const QUADRANT_LABELS = [
-  { x: "right", y: "top", label: "Efficient Carry", color: "var(--success)" },
-  { x: "left", y: "top", label: "High Impact Low KDA", color: "var(--warning)" },
-  { x: "right", y: "bottom", label: "Safe Low Impact", color: "var(--chart-axis)" },
-  { x: "left", y: "bottom", label: "Underperforming", color: "var(--danger)" },
-];
+
 
 export default function PerformanceScatter({ puuid }: PerformanceScatterProps) {
   const [selectedChampion, setSelectedChampion] = useState<number | null>(null);
@@ -94,7 +67,7 @@ export default function PerformanceScatter({ puuid }: PerformanceScatterProps) {
     [data]
   );
 
-  const names = useChampionNames(uniqueChampionIds);
+  const names = useChampionCatalog().data?.names ?? {};
 
   const filtered = useMemo(() => {
     if (!data) return [];

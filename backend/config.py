@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +18,11 @@ class Settings(BaseSettings):
 	app_name: str = "Farsight Analytics"
 	environment: Literal["development", "staging", "production", "test"] = "development"
 	debug: bool = False
+	farsight_admin_token: SecretStr | None = None
+	auto_refresh_enabled: bool = True
+	auto_refresh_hours: int = Field(default=6, ge=1, le=168)
+	auto_refresh_batch: int = Field(default=4, ge=1, le=10)
+	import_limit_mb: int = Field(default=900, ge=1)
 
 	# Riot API
 	riot_api_key: SecretStr
@@ -98,7 +103,7 @@ if __name__ == "__main__":
 	print(f"riot_api_key_set={bool(settings.riot_api_key.get_secret_value())}")
 	print(f"riot_region={settings.riot_region}")
 	print(f"riot_platform={settings.riot_platform}")
-	print(f"database_url={settings.database_url}")
+	print(f"database_url_set={bool(settings.database_url)}")
 	print(f"redis_url={settings.redis_url}")
 	print(f"celery_broker_url={settings.effective_celery_broker_url}")
 	print(f"celery_result_backend={settings.effective_celery_result_backend}")

@@ -4,15 +4,9 @@ export interface ChampionData {
   key: string; // e.g. "Yasuo" — used in image URLs
 }
 
-interface MerakiChampion {
-  id: number;
-  name: string;
-  key: string;
-}
-
 // fetch champion map: { [id: number]: ChampionData }
 async function fetchChampionMap(): Promise<Record<number, ChampionData>> {
-  const patch = await fetchLatestPatch();
+  const patch = await getLatestPatch();
 
   const res = await fetch(
     `https://ddragon.leagueoflegends.com/cdn/${patch}/data/en_US/champion.json`,

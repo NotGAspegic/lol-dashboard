@@ -3,7 +3,12 @@ import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import "@fontsource/inter/400.css";
 import "@fontsource/inter/500.css";
+import "@fontsource/inter/latin-600.css";
+import "@fontsource/inter/latin-700.css";
+import "@fontsource/inter/latin-800.css";
 import "./globals.css";
+import "./dashboard.css";
+import "./analytics.css";
 import Navbar from "@/components/ui/Navbar";
 import Footer from "@/components/ui/Footer";
 import Providers from "./providers";
@@ -39,14 +44,13 @@ export const metadata: Metadata = {
   },
   icons: {
     icon: [
-      { url: "/favicon/favicon.ico" },
-      { url: "/favicon/favicon.svg", type: "image/svg+xml" },
-      { url: "/favicon/favicon-96x96.png", sizes: "96x96", type: "image/png" },
+      { url: "/favicon/favicon.ico?v=2", sizes: "16x16 32x32 48x48" },
+      { url: "/favicon/favicon-96x96.png?v=2", sizes: "96x96", type: "image/png" },
+      { url: "/favicon/favicon.svg?v=2", sizes: "any", type: "image/svg+xml" },
     ],
-    apple: "/favicon/apple-touch-icon.png",
-    shortcut: "/favicon/favicon.ico",
+    apple: "/favicon/apple-touch-icon.png?v=2",
   },
-  manifest: "/favicon/site.webmanifest",
+  manifest: "/favicon/site.webmanifest?v=2",
 };
 
 export default function RootLayout({
@@ -62,7 +66,7 @@ export default function RootLayout({
         >
         <Providers>
           <Navbar />
-          <main className="max-w-6xl mx-auto px-4 py-6">
+          <main className="wrap main-content">
             {children}
           </main>
           <Footer />

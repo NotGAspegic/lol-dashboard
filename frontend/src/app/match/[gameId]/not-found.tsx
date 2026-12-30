@@ -6,7 +6,7 @@ export default function NotFound() {
       <div className="text-center">
         <h1 className="text-4xl font-bold text-primary mb-2">Match Not Found</h1>
         <p className="text-dim text-lg mb-4">
-          This match doesn't exist or has already been deleted.
+          This match doesn&apos;t exist or has already been deleted.
         </p>
         <Link
           href="/"

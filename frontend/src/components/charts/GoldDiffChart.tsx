@@ -62,12 +62,12 @@ export default function GoldDiffChart({ data }: GoldDiffChartProps) {
           <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
           <XAxis
             dataKey="minute"
-            stroke="rgba(255,255,255,0.3)"
+            stroke="var(--chart-axis)"
             style={{ fontSize: "12px" }}
             label={{ value: "Minute", position: "insideBottomRight", offset: -5 }}
           />
           <YAxis
-            stroke="rgba(255,255,255,0.3)"
+            stroke="var(--chart-axis)"
             style={{ fontSize: "12px" }}
             label={{ value: "Gold Diff (Blue - Red)", angle: -90, position: "insideLeft" }}
           />
@@ -91,6 +91,7 @@ export default function GoldDiffChart({ data }: GoldDiffChartProps) {
           />
           {/* Blue area for positive values */}
           <Area
+            name="Blue advantage"
             type="monotone"
             dataKey={(d: GoldDiffPoint) => (d.gold_diff >= 0 ? d.gold_diff : 0)}
             stroke="#1E9BE8"
@@ -100,6 +101,7 @@ export default function GoldDiffChart({ data }: GoldDiffChartProps) {
           />
           {/* Red area for negative values (inverted) */}
           <Area
+            name="Red advantage"
             type="monotone"
             dataKey={(d: GoldDiffPoint) => (d.gold_diff < 0 ? d.gold_diff : 0)}
             stroke="#E8523C"
